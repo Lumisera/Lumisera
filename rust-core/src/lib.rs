@@ -14,8 +14,7 @@ use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::watch;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -274,8 +273,177 @@ struct DashCheckpoint {
 struct RangeCheckpoint {
     url: String,
     total_size: u64,
+    #[serde(default)]
     chunk_size: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     range_offsets: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ranges: Vec<CheckpointRange>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct CheckpointRange {
+    start: u64,
+    end: u64,
+    offset: u64,
+}
+
+struct RangeScheduler {
+    checkpoint: RangeCheckpoint,
+    pending: Vec<usize>,
+    active: HashMap<usize, ActiveRange>,
+    target_chunk_size: u64,
+    minimum_steal_size: u64,
+    checkpoint_file: PathBuf,
+    next_lease_id: u64,
+    notify: Arc<Notify>,
+}
+
+struct ActiveRange {
+    lease_id: u64,
+    cancellation: CancellationToken,
+}
+
+enum RangeClaim {
+    Work {
+        range_index: usize,
+        start: u64,
+        end: u64,
+        lease_id: u64,
+        cancellation: CancellationToken,
+    },
+    Wait,
+    Done,
+}
+
+enum RangeStreamEvent<T> {
+    Item(Option<T>),
+    Stolen,
+}
+
+impl RangeScheduler {
+    async fn claim(&mut self) -> Result<RangeClaim, CoreError> {
+        loop {
+            if let Some((pending_index, &range_index)) =
+                self.pending.iter().enumerate().max_by_key(|(_, index)| {
+                    let range = &self.checkpoint.ranges[**index];
+                    range.end - range.start + 1 - range.offset
+                })
+            {
+                self.pending.swap_remove(pending_index);
+                let range = &self.checkpoint.ranges[range_index];
+                let range_start = range.start;
+                let remaining_start = range.start + range.offset;
+                let mut end = range.end;
+                if end - remaining_start + 1 > self.target_chunk_size {
+                    while end - remaining_start + 1 > self.target_chunk_size {
+                        let midpoint = remaining_start + (end - remaining_start).div_ceil(2);
+                        let sibling = CheckpointRange {
+                            start: midpoint,
+                            end,
+                            offset: 0,
+                        };
+                        end = midpoint - 1;
+                        self.checkpoint.ranges[range_index].end = end;
+                        self.checkpoint.ranges.push(sibling);
+                        self.pending.push(self.checkpoint.ranges.len() - 1);
+                    }
+                    save_checkpoint(&self.checkpoint_file, &self.checkpoint).await?;
+                }
+                let lease_id = self.next_lease_id;
+                self.next_lease_id = self.next_lease_id.wrapping_add(1);
+                let cancellation = CancellationToken::new();
+                self.active.insert(
+                    range_index,
+                    ActiveRange {
+                        lease_id,
+                        cancellation: cancellation.clone(),
+                    },
+                );
+                return Ok(RangeClaim::Work {
+                    range_index,
+                    start: range_start,
+                    end,
+                    lease_id,
+                    cancellation,
+                });
+            }
+
+            let stealable = self
+                .active
+                .iter()
+                .filter_map(|(&index, active)| {
+                    let range = &self.checkpoint.ranges[index];
+                    let remaining_start = range.start + range.offset;
+                    let remaining = range.end.saturating_sub(remaining_start).saturating_add(1);
+                    (remaining > self.minimum_steal_size).then_some((
+                        index,
+                        active.lease_id,
+                        remaining,
+                    ))
+                })
+                .max_by_key(|(_, _, remaining)| *remaining);
+            if let Some((range_index, lease_id, remaining)) = stealable {
+                let Some(active) = self.active.remove(&range_index) else {
+                    continue;
+                };
+                if active.lease_id != lease_id {
+                    self.active.insert(range_index, active);
+                    continue;
+                }
+                active.cancellation.cancel();
+                let range = &self.checkpoint.ranges[range_index];
+                let remaining_start = range.start + range.offset;
+                let midpoint = remaining_start + remaining / 2;
+                let right = CheckpointRange {
+                    start: midpoint,
+                    end: range.end,
+                    offset: 0,
+                };
+                self.checkpoint.ranges[range_index].end = midpoint - 1;
+                self.checkpoint.ranges.push(right);
+                self.pending.push(range_index);
+                self.pending.push(self.checkpoint.ranges.len() - 1);
+                save_checkpoint(&self.checkpoint_file, &self.checkpoint).await?;
+                continue;
+            }
+
+            if self.active.is_empty() {
+                return Ok(RangeClaim::Done);
+            }
+            return Ok(RangeClaim::Wait);
+        }
+    }
+
+    async fn record_progress(
+        &mut self,
+        range_index: usize,
+        lease_id: u64,
+        offset: u64,
+    ) -> Result<bool, CoreError> {
+        if !self
+            .active
+            .get(&range_index)
+            .is_some_and(|active| active.lease_id == lease_id)
+        {
+            return Ok(false);
+        }
+        self.checkpoint.ranges[range_index].offset = offset;
+        save_checkpoint(&self.checkpoint_file, &self.checkpoint).await?;
+        Ok(true)
+    }
+
+    fn complete(&mut self, range_index: usize, lease_id: u64) -> bool {
+        let is_current = self
+            .active
+            .get(&range_index)
+            .is_some_and(|active| active.lease_id == lease_id);
+        if is_current {
+            self.active.remove(&range_index);
+            self.notify.notify_one();
+        }
+        is_current
+    }
 }
 
 impl SpeedLimiter {
@@ -811,35 +979,12 @@ async fn download_ranges(
             .await
             .map_err(|error| CoreError::File(error.to_string()))?;
     }
-    let workers = u64::from(threads).min(total_size).max(1);
-    let chunk_size = total_size.div_ceil(workers);
-    let ranges: Vec<(usize, u64, u64)> = (0..workers)
-        .filter_map(|index| {
-            let start = index * chunk_size;
-            if start >= total_size {
-                return None;
-            }
-            Some((
-                index as usize,
-                start,
-                (start + chunk_size - 1).min(total_size - 1),
-            ))
-        })
-        .collect();
-    let mut checkpoint = read_checkpoint(
-        &checkpoint_file,
-        url.as_str(),
-        total_size,
-        chunk_size,
-        ranges.len(),
-    )
-    .await?;
+    let checkpoint = read_checkpoint(&checkpoint_file, url.as_str(), total_size).await?;
     let part_size = tokio::fs::metadata(&part)
         .await
         .map(|metadata| metadata.len())
         .ok();
     if part_size != Some(total_size) {
-        checkpoint.range_offsets.fill(0);
         let setup = tokio::fs::OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -851,51 +996,88 @@ async fn download_ranges(
             .set_len(total_size)
             .await
             .map_err(|error| CoreError::File(error.to_string()))?;
-        save_checkpoint(&checkpoint_file, &checkpoint).await?;
     }
-    for (index, start, end) in &ranges {
-        let range_len = end - start + 1;
-        if checkpoint.range_offsets[*index] > range_len {
-            checkpoint.range_offsets[*index] = 0;
-        }
-    }
-    save_checkpoint(&checkpoint_file, &checkpoint).await?;
-
-    let checkpoint = Arc::new(Mutex::new(checkpoint));
-    let range_offsets = checkpoint.lock().await.range_offsets.clone();
-    let pending = ranges
-        .into_iter()
-        .filter(|(index, start, end)| range_offsets[*index] < end - start + 1)
-        .collect::<Vec<_>>();
-    stream::iter(pending)
+    let pending = checkpoint
+        .ranges
+        .iter()
+        .enumerate()
+        .filter_map(|(index, range)| (range.offset < range.end - range.start + 1).then_some(index))
+        .collect();
+    let target_chunk_size = total_size.div_ceil(u64::from(threads.clamp(1, 64)) * 8);
+    let scheduler = Arc::new(Mutex::new(RangeScheduler {
+        checkpoint,
+        pending,
+        active: HashMap::new(),
+        target_chunk_size: target_chunk_size.max(256 * 1024),
+        minimum_steal_size: target_chunk_size.clamp(16 * 1024, 64 * 1024),
+        checkpoint_file: checkpoint_file.clone(),
+        next_lease_id: 0,
+        notify: Arc::new(Notify::new()),
+    }));
+    let worker_count = threads.clamp(1, 64) as usize;
+    stream::iter(0..worker_count)
         .map(Ok::<_, CoreError>)
-        .try_for_each_concurrent(threads as usize, |(index, start, end)| {
+        .try_for_each_concurrent(worker_count, |_| {
             let client = client.clone();
             let url = url.clone();
             let part = part.clone();
             let speed_limiter = speed_limiter.clone();
             let cookie = cookie.clone();
             let task = task.clone();
-            let checkpoint = checkpoint.clone();
-            let checkpoint_file = checkpoint_file.clone();
+            let scheduler = scheduler.clone();
             async move {
-                download_range(
-                    RangeTransfer {
-                        client: &client,
-                        url: &url,
-                        part: &part,
-                        total_size,
-                        speed_limiter,
-                        cookie,
-                        task,
-                        range_index: index,
-                        checkpoint: checkpoint.clone(),
-                        checkpoint_file: checkpoint_file.clone(),
-                    },
-                    start,
-                    end,
-                )
-                .await?;
+                loop {
+                    task.wait_until_running().await?;
+                    let (claim, notify) = {
+                        let mut state = scheduler.lock().await;
+                        let claim = state.claim().await?;
+                        (claim, state.notify.clone())
+                    };
+                    match claim {
+                        RangeClaim::Done => {
+                            notify.notify_one();
+                            break;
+                        }
+                        RangeClaim::Wait => {
+                            let mut paused = task.paused.subscribe();
+                            tokio::select! {
+                                _ = task.cancellation.cancelled() => return Err(CoreError::Cancelled),
+                                _ = notify.notified() => {}
+                                _ = paused.changed() => {}
+                            }
+                        }
+                        RangeClaim::Work {
+                            range_index,
+                            start,
+                            end,
+                            lease_id,
+                            cancellation,
+                        } => {
+                            let completed = download_range(
+                                RangeTransfer {
+                                    client: &client,
+                                    url: &url,
+                                    part: &part,
+                                    total_size,
+                                    speed_limiter: speed_limiter.clone(),
+                                    cookie: cookie.clone(),
+                                    task: task.clone(),
+                                    range_index,
+                                    lease_id,
+                                    cancellation,
+                                    scheduler: scheduler.clone(),
+                                },
+                                start,
+                                end,
+                            )
+                            .await?;
+                            if completed {
+                                let mut state = scheduler.lock().await;
+                                state.complete(range_index, lease_id);
+                            }
+                        }
+                    }
+                }
                 Ok(())
             }
         })
@@ -912,21 +1094,42 @@ async fn read_checkpoint(
     path: &Path,
     url: &str,
     total_size: u64,
-    chunk_size: u64,
-    range_count: usize,
 ) -> Result<RangeCheckpoint, CoreError> {
     let existing = match tokio::fs::read(path).await {
         Ok(bytes) => serde_json::from_slice::<RangeCheckpoint>(&bytes).ok(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(CoreError::File(error.to_string())),
     };
-    if let Some(checkpoint) = existing.filter(|checkpoint| {
-        checkpoint.url == url
-            && checkpoint.total_size == total_size
-            && checkpoint.chunk_size == chunk_size
-            && checkpoint.range_offsets.len() == range_count
-    }) {
-        return Ok(checkpoint);
+    if let Some(mut checkpoint) =
+        existing.filter(|checkpoint| checkpoint.url == url && checkpoint.total_size == total_size)
+    {
+        if checkpoint.ranges.is_empty()
+            && checkpoint.chunk_size > 0
+            && !checkpoint.range_offsets.is_empty()
+        {
+            let chunk_size = checkpoint.chunk_size;
+            checkpoint.ranges = checkpoint
+                .range_offsets
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &offset)| {
+                    let start = (index as u64).checked_mul(chunk_size)?;
+                    if start >= total_size {
+                        return None;
+                    }
+                    let end = start.saturating_add(chunk_size - 1).min(total_size - 1);
+                    Some(CheckpointRange {
+                        start,
+                        end,
+                        offset: offset.min(end - start + 1),
+                    })
+                })
+                .collect();
+            checkpoint.range_offsets.clear();
+        }
+        if checkpoint_ranges_are_valid(&checkpoint.ranges, total_size) {
+            return Ok(checkpoint);
+        }
     }
     match tokio::fs::remove_file(path).await {
         Ok(()) => {}
@@ -936,9 +1139,34 @@ async fn read_checkpoint(
     Ok(RangeCheckpoint {
         url: url.to_string(),
         total_size,
-        chunk_size,
-        range_offsets: vec![0; range_count],
+        chunk_size: 0,
+        range_offsets: Vec::new(),
+        ranges: vec![CheckpointRange {
+            start: 0,
+            end: total_size - 1,
+            offset: 0,
+        }],
     })
+}
+
+fn checkpoint_ranges_are_valid(ranges: &[CheckpointRange], total_size: u64) -> bool {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_by_key(|range| range.start);
+    let mut expected_start = 0;
+    for range in sorted {
+        let length = range
+            .end
+            .checked_sub(range.start)
+            .and_then(|n| n.checked_add(1));
+        if range.start != expected_start || length.is_none_or(|length| range.offset > length) {
+            return false;
+        }
+        let Some(next_start) = range.end.checked_add(1) else {
+            return range.end == total_size - 1;
+        };
+        expected_start = next_start;
+    }
+    expected_start == total_size
 }
 
 async fn save_checkpoint(path: &Path, checkpoint: &RangeCheckpoint) -> Result<(), CoreError> {
@@ -962,15 +1190,16 @@ struct RangeTransfer<'a> {
     cookie: Option<header::HeaderValue>,
     task: Arc<DownloadTask>,
     range_index: usize,
-    checkpoint: Arc<Mutex<RangeCheckpoint>>,
-    checkpoint_file: PathBuf,
+    lease_id: u64,
+    cancellation: CancellationToken,
+    scheduler: Arc<Mutex<RangeScheduler>>,
 }
 
 async fn download_range(
     transfer: RangeTransfer<'_>,
     start: u64,
     end: u64,
-) -> Result<(), CoreError> {
+) -> Result<bool, CoreError> {
     let RangeTransfer {
         client,
         url,
@@ -980,26 +1209,34 @@ async fn download_range(
         cookie,
         task,
         range_index,
-        checkpoint,
-        checkpoint_file,
+        lease_id,
+        cancellation,
+        scheduler,
     } = transfer;
     for attempt in 0..5_u32 {
         task.wait_until_running().await?;
-        let completed_bytes = checkpoint.lock().await.range_offsets[range_index];
+        if cancellation.is_cancelled() {
+            return Ok(false);
+        }
+        let completed_bytes = scheduler.lock().await.checkpoint.ranges[range_index].offset;
         let range_length = end - start + 1;
         if completed_bytes >= range_length {
-            return Ok(());
+            return Ok(true);
         }
         let current_start = start + completed_bytes;
         let response = match tokio::select! {
             _ = task.cancellation.cancelled() => return Err(CoreError::Cancelled),
+            _ = cancellation.cancelled() => return Ok(false),
             response = attach_same_origin_cookie(client.get(url.clone()), url, url, cookie.as_ref())
                 .header(header::RANGE, format!("bytes={current_start}-{end}"))
                 .send() => response,
         } {
             Ok(response) => response,
             Err(_) if attempt < 4 => {
-                cancellable_retry_delay(attempt, &task).await?;
+                tokio::select! {
+                    _ = cancellation.cancelled() => return Ok(false),
+                    result = cancellable_retry_delay(attempt, &task) => result?,
+                }
                 continue;
             }
             Err(error) => return Err(CoreError::Download(error.to_string())),
@@ -1026,8 +1263,10 @@ async fn download_range(
         let mut body = response.bytes_stream();
         let mut stream_error = None;
         loop {
-            let Some(item) = next_stream_item(&mut body, &task).await? else {
-                break;
+            let item = match next_range_stream_item(&mut body, &task, &cancellation).await? {
+                RangeStreamEvent::Stolen => return Ok(false),
+                RangeStreamEvent::Item(Some(item)) => item,
+                RangeStreamEvent::Item(None) => break,
             };
             match item {
                 Ok(bytes) => {
@@ -1037,7 +1276,23 @@ async fn download_range(
                         ));
                     }
                     if let Some(limiter) = &speed_limiter {
-                        limiter.acquire(bytes.len() as u64).await;
+                        tokio::select! {
+                            _ = task.cancellation.cancelled() => return Err(CoreError::Cancelled),
+                            _ = cancellation.cancelled() => return Ok(false),
+                            _ = limiter.acquire(bytes.len() as u64) => {}
+                        }
+                    }
+                    let mut scheduler_state = scheduler.lock().await;
+                    if !scheduler_state
+                        .active
+                        .get(&range_index)
+                        .is_some_and(|active| active.lease_id == lease_id)
+                    {
+                        return Ok(false);
+                    }
+                    let active_end = scheduler_state.checkpoint.ranges[range_index].end;
+                    if written + bytes.len() as u64 > active_end - start + 1 {
+                        return Ok(false);
                     }
                     file.write_all(&bytes)
                         .await
@@ -1046,10 +1301,18 @@ async fn download_range(
                     file.sync_data()
                         .await
                         .map_err(|error| CoreError::File(error.to_string()))?;
-                    let mut state = checkpoint.lock().await;
-                    state.range_offsets[range_index] = written;
-                    save_checkpoint(&checkpoint_file, &state).await?;
-                    let downloaded = state.range_offsets.iter().sum::<u64>();
+                    if !scheduler_state
+                        .record_progress(range_index, lease_id, written)
+                        .await?
+                    {
+                        return Ok(false);
+                    }
+                    let downloaded = scheduler_state
+                        .checkpoint
+                        .ranges
+                        .iter()
+                        .map(|range| range.offset)
+                        .sum::<u64>();
                     let elapsed = started.elapsed().as_secs_f64().max(0.001);
                     task.update_transfer_stats(
                         downloaded as f64 * 100.0 / total_size as f64,
@@ -1070,14 +1333,17 @@ async fn download_range(
         drop(file);
 
         if stream_error.is_none() && written == expected {
-            return Ok(());
+            return Ok(true);
         }
         if attempt == 4 {
             return Err(CoreError::Download(stream_error.unwrap_or_else(|| {
                 format!("Incomplete byte range {start}-{end}: wrote {written} of {range_length}")
             })));
         }
-        cancellable_retry_delay(attempt, &task).await?;
+        tokio::select! {
+            _ = cancellation.cancelled() => return Ok(false),
+            result = cancellable_retry_delay(attempt, &task) => result?,
+        }
     }
     Err(CoreError::Download("Range retry limit reached".into()))
 }
@@ -2306,6 +2572,35 @@ where
     }
 }
 
+async fn next_range_stream_item<S>(
+    body: &mut S,
+    task: &DownloadTask,
+    lease_cancellation: &CancellationToken,
+) -> Result<RangeStreamEvent<S::Item>, CoreError>
+where
+    S: Stream + Unpin,
+{
+    let mut paused = task.paused.subscribe();
+    loop {
+        if *paused.borrow() {
+            tokio::select! {
+                _ = lease_cancellation.cancelled() => return Ok(RangeStreamEvent::Stolen),
+                result = task.wait_until_running() => result?,
+            }
+        }
+        tokio::select! {
+            _ = task.cancellation.cancelled() => return Err(CoreError::Cancelled),
+            _ = lease_cancellation.cancelled() => return Ok(RangeStreamEvent::Stolen),
+            changed = paused.changed() => {
+                if changed.is_err() {
+                    return Err(CoreError::Download("Task control channel closed".into()));
+                }
+            }
+            item = body.next() => return Ok(RangeStreamEvent::Item(item)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2588,38 +2883,189 @@ mod tests {
     }
 
     #[test]
-    fn checkpoints_are_bound_to_source_size_and_chunk_layout() {
+    fn checkpoints_migrate_existing_range_offsets_and_reject_other_sources() {
         let directory = tempfile::tempdir().unwrap();
         let checkpoint_file = directory.path().join("download.lumisera.ckpt");
-        let checkpoint = RangeCheckpoint {
-            url: "https://example.test/asset".into(),
-            total_size: 100,
-            chunk_size: 25,
-            range_offsets: vec![25, 0, 0, 0],
-        };
+        std::fs::write(
+            &checkpoint_file,
+            serde_json::json!({
+                "url": "https://example.test/asset",
+                "total_size": 100,
+                "chunk_size": 25,
+                "range_offsets": [25, 0, 0, 0]
+            })
+            .to_string(),
+        )
+        .unwrap();
         let rt = runtime().unwrap();
-        rt.block_on(save_checkpoint(&checkpoint_file, &checkpoint))
-            .unwrap();
         let restored = rt
             .block_on(read_checkpoint(
                 &checkpoint_file,
                 "https://example.test/asset",
                 100,
-                25,
-                4,
             ))
             .unwrap();
-        assert_eq!(restored.range_offsets, vec![25, 0, 0, 0]);
+        assert_eq!(
+            restored.ranges,
+            vec![
+                CheckpointRange {
+                    start: 0,
+                    end: 24,
+                    offset: 25
+                },
+                CheckpointRange {
+                    start: 25,
+                    end: 49,
+                    offset: 0
+                },
+                CheckpointRange {
+                    start: 50,
+                    end: 74,
+                    offset: 0
+                },
+                CheckpointRange {
+                    start: 75,
+                    end: 99,
+                    offset: 0
+                }
+            ]
+        );
         let fresh = rt
             .block_on(read_checkpoint(
                 &checkpoint_file,
                 "https://example.test/other",
                 100,
-                25,
-                4,
             ))
             .unwrap();
-        assert_eq!(fresh.range_offsets, vec![0; 4]);
+        assert_eq!(
+            fresh.ranges,
+            vec![CheckpointRange {
+                start: 0,
+                end: 99,
+                offset: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn range_scheduler_bisects_largest_pending_interval() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint_file = directory.path().join("download.lumisera.ckpt");
+        let mut scheduler = RangeScheduler {
+            checkpoint: RangeCheckpoint {
+                url: "https://example.test/asset".into(),
+                total_size: 1000,
+                chunk_size: 0,
+                range_offsets: Vec::new(),
+                ranges: vec![
+                    CheckpointRange {
+                        start: 0,
+                        end: 199,
+                        offset: 0,
+                    },
+                    CheckpointRange {
+                        start: 200,
+                        end: 999,
+                        offset: 0,
+                    },
+                ],
+            },
+            pending: vec![0, 1],
+            active: HashMap::new(),
+            target_chunk_size: 100,
+            minimum_steal_size: 50,
+            checkpoint_file,
+            next_lease_id: 0,
+            notify: Arc::new(Notify::new()),
+        };
+        let rt = runtime().unwrap();
+        let RangeClaim::Work {
+            range_index,
+            start,
+            end,
+            ..
+        } = rt.block_on(scheduler.claim()).unwrap()
+        else {
+            panic!("expected a pending range claim");
+        };
+        assert_eq!((range_index, start, end), (1, 200, 299));
+        assert_eq!(scheduler.checkpoint.ranges[1].end, 299);
+        assert_eq!(
+            scheduler.checkpoint.ranges[2],
+            CheckpointRange {
+                start: 600,
+                end: 999,
+                offset: 0
+            }
+        );
+        assert_eq!(
+            &scheduler.checkpoint.ranges[3..],
+            &[
+                CheckpointRange {
+                    start: 400,
+                    end: 599,
+                    offset: 0
+                },
+                CheckpointRange {
+                    start: 300,
+                    end: 399,
+                    offset: 0
+                }
+            ]
+        );
+        assert_eq!(scheduler.pending, vec![0, 2, 3, 4]);
+    }
+
+    #[test]
+    fn range_scheduler_steals_half_of_an_active_range() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint_file = directory.path().join("download.lumisera.ckpt");
+        let mut scheduler = RangeScheduler {
+            checkpoint: RangeCheckpoint {
+                url: "https://example.test/asset".into(),
+                total_size: 1000,
+                chunk_size: 0,
+                range_offsets: Vec::new(),
+                ranges: vec![CheckpointRange {
+                    start: 0,
+                    end: 999,
+                    offset: 0,
+                }],
+            },
+            pending: vec![0],
+            active: HashMap::new(),
+            target_chunk_size: 1000,
+            minimum_steal_size: 100,
+            checkpoint_file,
+            next_lease_id: 0,
+            notify: Arc::new(Notify::new()),
+        };
+        let rt = runtime().unwrap();
+        let RangeClaim::Work {
+            range_index: 0,
+            lease_id: first_lease,
+            cancellation,
+            ..
+        } = rt.block_on(scheduler.claim()).unwrap()
+        else {
+            panic!("expected the initial range claim");
+        };
+        let RangeClaim::Work {
+            range_index,
+            start,
+            end,
+            lease_id: second_lease,
+            ..
+        } = rt.block_on(scheduler.claim()).unwrap()
+        else {
+            panic!("expected the stolen range claim");
+        };
+
+        assert!(cancellation.is_cancelled());
+        assert_ne!(first_lease, second_lease);
+        assert!(matches!((start, end), (0, 499) | (500, 999)));
+        assert!(!scheduler.complete(0, first_lease));
+        assert!(scheduler.active.contains_key(&range_index));
     }
 
     #[test]
@@ -2667,9 +3113,26 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            let content = b"Hello world";
-            for _ in 0..5 {
-                let (mut socket, _) = listener.accept().unwrap();
+            let content = (0..1_048_576)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>();
+            listener.set_nonblocking(true).unwrap();
+            let mut last_request = Instant::now();
+            loop {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(connection) => {
+                        last_request = Instant::now();
+                        connection
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if last_request.elapsed() > Duration::from_secs(1) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(error) => panic!("failed to accept range request: {error}"),
+                };
                 let mut reader = BufReader::new(socket.try_clone().unwrap());
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
@@ -2728,6 +3191,11 @@ mod tests {
             ))
             .unwrap();
         server.join().unwrap();
-        assert_eq!(std::fs::read(result).unwrap(), b"Hello world");
+        assert_eq!(
+            std::fs::read(result).unwrap(),
+            (0..1_048_576)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>()
+        );
     }
 }
