@@ -3,6 +3,7 @@ package com.lumisera.downloader
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.app.DownloadManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -13,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.PowerManager
+import android.provider.Browser
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.Settings as AndroidSettings
@@ -93,6 +95,8 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.LinearProgressIndicator
@@ -130,6 +134,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
 import java.net.URI
 import java.text.DateFormat
 import java.util.UUID
@@ -148,10 +153,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
+    private var incomingDownload by mutableStateOf<ExternalDownloadRequest?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         HostBlocklist.initialize(applicationContext)
         UBlockFilterUpdateScheduler.schedule(applicationContext)
+        receiveExternalIntent(intent)
 
         setContent {
             MaterialTheme(
@@ -174,19 +182,132 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxSize().blur(3.dp)
                     )
                     Box(Modifier.fillMaxSize().background(Color(0x880B0D14)))
-                    DownloadManagerApp()
+                    DownloadManagerApp(
+                        incomingDownload = incomingDownload,
+                        onIncomingHandled = { incomingDownload = null }
+                    )
                 }
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        receiveExternalIntent(intent)
+    }
+
+    private fun receiveExternalIntent(intent: Intent) {
+        incomingDownload = parseExternalDownloadIntent(intent)?.copy(requestId = System.nanoTime())
+    }
+}
+
+internal data class ExternalDownloadRequest(
+    val url: String? = null,
+    val torrentUri: Uri? = null,
+    val userAgent: String? = null,
+    val referer: String? = null,
+    val cookie: String? = null,
+    val requestId: Long = 0L
+)
+
+internal fun parseExternalDownloadIntent(intent: Intent): ExternalDownloadRequest? {
+    val url: String?
+    val torrentUri: Uri?
+    when (intent.action) {
+        Intent.ACTION_VIEW -> {
+            val uri = intent.data ?: intent.dataString?.let(Uri::parse) ?: return null
+            when (uri.scheme?.lowercase()) {
+                "http", "https", "magnet" -> {
+                    url = uri.toString()
+                    torrentUri = null
+                }
+                "content", "file" -> {
+                    val isTorrent = intent.type?.equals("application/x-bittorrent", true) == true ||
+                        uri.lastPathSegment?.endsWith(".torrent", true) == true
+                    if (!isTorrent) return null
+                    url = null
+                    torrentUri = uri
+                }
+                else -> return null
+            }
+        }
+        Intent.ACTION_SEND -> {
+            val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString() ?: return null
+            url = extractSharedDownloadUrl(text) ?: return null
+            torrentUri = null
+        }
+        else -> return null
+    }
+
+    fun header(name: String): String? {
+        val headers = intent.getBundleExtra(Browser.EXTRA_HEADERS)
+        val value = headers?.keySet()
+            ?.firstOrNull { it.equals(name, ignoreCase = true) }
+            ?.let { headers.get(it) as? String }
+            ?: intent.getStringExtra(name)
+        return value?.takeIf(String::isNotBlank)
+    }
+
+    return ExternalDownloadRequest(
+        url = url,
+        torrentUri = torrentUri,
+        userAgent = header("User-Agent"),
+        referer = header("Referer")
+            ?: intent.getParcelableExtra<Uri>(Intent.EXTRA_REFERRER)?.toString(),
+        cookie = header("Cookie")
+    )
+}
+
+internal fun extractSharedDownloadUrl(text: String): String? {
+    val match = Regex("""(?i)(https?://[^\s<>"']+|magnet:\?[^\s<>"']+)""")
+        .find(text)
+        ?.value
+        ?.trimEnd('.', ',', ';', ':', ')', ']', '}')
+    return match?.takeIf(String::isNotBlank)
+}
+
+private fun cacheTorrent(context: Context, uri: Uri): File {
+    val torrent = File(context.filesDir, "torrents/torrent-${System.currentTimeMillis()}.torrent")
+    val directory = torrent.parentFile ?: throw IOException("Unable to create torrent cache")
+    if (!directory.exists() && !directory.mkdirs()) {
+        throw IOException("Unable to create torrent cache")
+    }
+    try {
+        val input = context.contentResolver.openInputStream(uri)
+            ?: throw IOException("Unable to read selected torrent")
+        input.use { stream -> torrent.outputStream().use(stream::copyTo) }
+    } catch (error: Exception) {
+        torrent.delete()
+        throw error
+    }
+    return torrent
 }
 
 @Composable
-private fun DownloadManagerApp() {
+private fun DownloadManagerApp(
+    incomingDownload: ExternalDownloadRequest?,
+    onIncomingHandled: () -> Unit
+) {
     val context = LocalContext.current
     var selected by remember { mutableStateOf(0) }
+    var externalMessage by remember { mutableStateOf<String?>(null) }
+    val snackbarHostState = remember { SnackbarHostState() }
     val browserSession = remember {
         BrowserSession(DownloadSettingsStore.read(context).searchEngine.homepageUrl)
+    }
+    LaunchedEffect(incomingDownload?.requestId) {
+        incomingDownload?.let { request ->
+            selected = 0
+            val description = request.url ?: request.torrentUri?.lastPathSegment ?: "torrent file"
+            externalMessage = "Received from external app: ${description.take(120)}"
+        }
+    }
+    LaunchedEffect(externalMessage) {
+        externalMessage?.let { message ->
+            snackbarHostState.showSnackbar(message)
+            externalMessage = null
+        }
     }
     var activeDownloadCount by remember { mutableIntStateOf(0) }
     LaunchedEffect(context) {
@@ -198,6 +319,7 @@ private fun DownloadManagerApp() {
     }
     Scaffold(
         containerColor = Color.Transparent,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
             NavigationBar(
                 modifier = Modifier
@@ -248,7 +370,7 @@ private fun DownloadManagerApp() {
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (selected) {
-                0 -> DownloadsScreen()
+                0 -> DownloadsScreen(incomingDownload, onIncomingHandled)
                 1 -> BrowserScreen(browserSession)
                 2 -> SearchScreen()
                 else -> SettingsScreen(
@@ -266,29 +388,38 @@ private fun DownloadManagerApp() {
 }
 
 @Composable
-private fun DownloadsScreen(modifier: Modifier = Modifier) {
+private fun DownloadsScreen(
+    incomingDownload: ExternalDownloadRequest?,
+    onIncomingHandled: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     val context = LocalContext.current
     var url by remember { mutableStateOf("") }
+    var pendingTorrentUri by remember { mutableStateOf<Uri?>(null) }
+    var requestHeaders by remember { mutableStateOf<ExternalDownloadRequest?>(null) }
     val settings = remember { DownloadSettingsStore.read(context) }
     var threadCount by remember { mutableFloatStateOf(settings.defaultThreads.toFloat()) }
     var records by remember { mutableStateOf(DownloadHistory.all(context)) }
     var category by remember { mutableStateOf("All") }
     var showAddDialog by remember { mutableStateOf(false) }
     var liveSpeed by remember { mutableStateOf("0") }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(incomingDownload?.requestId) {
+        incomingDownload?.let { request ->
+            url = request.url ?: request.torrentUri?.toString().orEmpty()
+            pendingTorrentUri = request.torrentUri
+            requestHeaders = request
+            showAddDialog = true
+            onIncomingHandled()
+        }
+    }
     val torrentPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            val torrent = File(context.filesDir, "torrents/torrent-${System.currentTimeMillis()}.torrent")
             try {
-                if (!torrent.parentFile!!.exists() && !torrent.parentFile!!.mkdirs()) {
-                    error("Unable to create torrent cache")
-                }
-                val input = context.contentResolver.openInputStream(uri)
-                    ?: error("Unable to read selected torrent")
-                input.use { stream -> torrent.outputStream().use(stream::copyTo) }
+                val torrent = cacheTorrent(context, uri)
                 DownloadService.enqueueTorrent(context, torrent.absolutePath)
                 records = DownloadHistory.all(context)
             } catch (error: Exception) {
-                torrent.delete()
                 Toast.makeText(context, error.message ?: "Unable to add torrent", Toast.LENGTH_LONG).show()
             }
         }
@@ -411,6 +542,8 @@ private fun DownloadsScreen(modifier: Modifier = Modifier) {
                 val clipboard = context.getSystemService(ClipboardManager::class.java)
                 url = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
                     ?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                pendingTorrentUri = null
+                requestHeaders = null
                 showAddDialog = true
             },
             modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 16.dp),
@@ -423,19 +556,37 @@ private fun DownloadsScreen(modifier: Modifier = Modifier) {
 
     if (showAddDialog) {
         AlertDialog(
-            onDismissRequest = { showAddDialog = false },
-            title = { Text("Add download") },
+            onDismissRequest = {
+                showAddDialog = false
+                pendingTorrentUri = null
+                requestHeaders = null
+            },
+            title = { Text(if (pendingTorrentUri != null) "Add torrent" else "Add download") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassTextField(url, { url = it }, "HTTP(S) link or magnet")
+                    GlassTextField(
+                        url,
+                        {
+                            url = it
+                            if (it != pendingTorrentUri?.toString()) {
+                                pendingTorrentUri = null
+                                requestHeaders = null
+                            }
+                        },
+                        "HTTP(S) link or magnet"
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         GlassButton("Paste link") {
                             val clipboard = context.getSystemService(ClipboardManager::class.java)
                             url = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
                                 ?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                            pendingTorrentUri = null
+                            requestHeaders = null
                         }
                         GlassButton("Choose .torrent") {
                             showAddDialog = false
+                            pendingTorrentUri = null
+                            requestHeaders = null
                             torrentPicker.launch("application/x-bittorrent")
                         }
                     }
@@ -454,17 +605,52 @@ private fun DownloadsScreen(modifier: Modifier = Modifier) {
             confirmButton = {
                 TextButton(onClick = {
                     try {
-                        DownloadService.enqueue(context, url.trim(), threads = threadCount.toInt())
-                        url = ""
-                        records = DownloadHistory.all(context)
-                        showAddDialog = false
+                        val torrentUri = pendingTorrentUri
+                        val headers = requestHeaders
+                        if (torrentUri != null) {
+                            scope.launch {
+                                try {
+                                    val torrent = withContext(Dispatchers.IO) {
+                                        cacheTorrent(context, torrentUri)
+                                    }
+                                    DownloadService.enqueueTorrent(context, torrent.absolutePath)
+                                    records = DownloadHistory.all(context)
+                                    url = ""
+                                    pendingTorrentUri = null
+                                    requestHeaders = null
+                                    showAddDialog = false
+                                } catch (error: Exception) {
+                                    Toast.makeText(
+                                        context,
+                                        error.message ?: "Unable to add torrent",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        } else {
+                            DownloadService.enqueue(
+                                context,
+                                url.trim(),
+                                userAgent = headers?.userAgent,
+                                threads = threadCount.toInt(),
+                                referer = headers?.referer,
+                                cookie = headers?.cookie
+                            )
+                            url = ""
+                            requestHeaders = null
+                            showAddDialog = false
+                        }
                     } catch (error: IllegalArgumentException) {
                         Toast.makeText(context, error.message ?: "Invalid URL", Toast.LENGTH_LONG).show()
                     }
                 }) { Text("Download", color = Color(0xFF8B9EFF)) }
             },
             dismissButton = {
-                TextButton(onClick = { showAddDialog = false }) { Text("Cancel") }
+                TextButton(onClick = {
+                    showAddDialog = false
+                    pendingTorrentUri = null
+                    requestHeaders = null
+                }) { Text("Cancel") }
             },
             containerColor = Color(0xFF141722),
             titleContentColor = Color.White,
