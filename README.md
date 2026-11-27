@@ -1,16 +1,35 @@
-## Hi there 👋
+# Lumisera Downloads
 
-<!--
-**Lumisera/Lumisera** is a ✨ _special_ ✨ repository because its `README.md` (this file) appears on your GitHub profile.
+Lumisera is an Android HTTP/HTTPS download manager with a built-in WebView, a Rust transfer engine, resumable downloads, and support for simple unencrypted HLS media playlists containing transport-stream segments.
 
-Here are some ideas to get you started:
+## Build
 
-- 🔭 I’m currently working on ...
-- 🌱 I’m currently learning ...
-- 👯 I’m looking to collaborate on ...
-- 🤔 I’m looking for help with ...
-- 💬 Ask me about ...
-- 📫 How to reach me: ...
-- 😄 Pronouns: ...
-- ⚡ Fun fact: ...
--->
+Run the Codespace setup once to install the Android SDK/NDK, Rust Android targets, `cargo-ndk`, and the image library used to generate launcher assets:
+
+```sh
+./scripts/setup_codespace.sh
+```
+
+Then run the tests and create a debug APK:
+
+```sh
+./gradlew testDebugUnitTest
+./gradlew assembleDebug
+```
+
+Release builds are optimized and signed locally:
+
+```sh
+./gradlew testReleaseUnitTest
+./gradlew assembleRelease
+```
+
+`assembleRelease` also copies the signed APK to `release/Lumisera-Downloader-v9.9.1999.apk`. The local release keystore and its password are created by the setup script and stored only in ignored local files (`lumisera-release.jks` and `local.properties`). Back them up securely; without that key, future release APKs cannot update this signed build. `scripts/generate_android_assets.py` regenerates launcher icons from `Icon.png` and copies `Bg.jpg` into Android resources.
+
+## Behavior and limitations
+
+- Downloads use HTTP or HTTPS with TLS certificate verification, bounded retries, and byte-range resume when supported by the server.
+- The browser can detect direct media URLs and standard video MIME types. It forwards the WebView user-agent for a user-selected download; cookies and referrer credentials are not extracted or transferred.
+- HLS support is limited to media playlists with ordinary HTTP(S) transport-stream segments. Master playlists, encrypted playlists, fragmented MP4, and DASH manifests are rejected rather than downloaded as if they were playable media.
+- Completed files are published to Android's `Downloads` collection using MediaStore. The background service holds partial wake and Wi-Fi locks during active work.
+- Search filters local download history. Torrent discovery and third-party subtitle scraping are not included.
