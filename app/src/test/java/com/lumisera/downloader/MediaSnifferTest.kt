@@ -49,6 +49,18 @@ class MediaSnifferTest {
     }
 
     @Test
+    fun preferredResolutionRanksBestAvailableAtOrBelowTheSelectedLimitFirst() {
+        assertTrue(preferredResolutionRank("1080p", PreferredResolution.BEST) >
+            preferredResolutionRank("720p", PreferredResolution.BEST))
+        assertTrue(preferredResolutionRank("1080p", PreferredResolution.P1080) >
+            preferredResolutionRank("720p", PreferredResolution.P1080))
+        assertTrue(preferredResolutionRank("720p", PreferredResolution.P720) >
+            preferredResolutionRank("480p", PreferredResolution.P720))
+        assertTrue(preferredResolutionRank("480p", PreferredResolution.P720) >
+            preferredResolutionRank("1080p", PreferredResolution.P720))
+    }
+
+    @Test
     fun blocklistMatchesExactAndParentDomains() {
         val hosts = setOf("ads.example", "tracker.test")
         assertTrue(HostBlocklist.matches("ads.example", hosts))

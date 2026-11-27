@@ -585,7 +585,17 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                         }
                     }
                 }
-                mediaQualities = mediaQualities + (media.url to choices)
+                val settings = DownloadSettingsStore.read(context)
+                val preference = if (settings.hlsDashPluginEnabled) {
+                    settings.preferredResolution
+                } else {
+                    PreferredResolution.BEST
+                }
+                mediaQualities = mediaQualities + (
+                    media.url to choices.sortedByDescending {
+                        preferredResolutionRank(it.label, preference)
+                    }
+                )
                 if (choices.isEmpty()) {
                     Toast.makeText(context, "No downloadable quality variants were found", Toast.LENGTH_LONG).show()
                 }
@@ -1037,8 +1047,9 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                                     Toast.makeText(context, error.message ?: "System download failed", Toast.LENGTH_LONG).show()
                                 }
                             }
-                            if (media.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true) ||
-                                media.url.substringBefore('?').endsWith(".mpd", ignoreCase = true)
+                            if (DownloadSettingsStore.read(context).hlsDashPluginEnabled &&
+                                (media.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true) ||
+                                    media.url.substringBefore('?').endsWith(".mpd", ignoreCase = true))
                             ) {
                                 val qualities = mediaQualities[media.url]
                                 if (qualities == null) {
@@ -1048,8 +1059,13 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                                         if (loadingQualityUrl == null) loadMediaQualities(media)
                                     }
                                 } else {
-                                    qualities.forEach { quality ->
-                                        GlassButton("Download ${quality.label}") {
+                                    qualities.forEachIndexed { index, quality ->
+                                        GlassButton(
+                                            "Download ${quality.label}" +
+                                                if (index == 0 && DownloadSettingsStore.read(context).hlsDashPluginEnabled) {
+                                                    " · Preferred"
+                                                } else ""
+                                        ) {
                                             enqueueQuality(media, quality)
                                         }
                                     }
@@ -1244,6 +1260,7 @@ private fun SettingsScreen(
     var settings by remember { mutableStateOf(DownloadSettingsStore.read(context)) }
     var directory by remember { mutableStateOf(settings.saveDirectory) }
     var message by remember { mutableStateOf<String?>(null) }
+    var settingsSearch by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     var updatingFilters by remember { mutableStateOf(false) }
     var showSearchEngines by remember { mutableStateOf(false) }
@@ -1292,6 +1309,8 @@ private fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text("Settings", style = MaterialTheme.typography.headlineMedium, color = Color.White)
+        GlassTextField(settingsSearch, { settingsSearch = it }, "Search settings...")
+        if (settingsSearch.matchesSettingsFilter("download storage save path concurrent connections speed limit")) {
         SettingsSection("Download & Storage") {
             Text("Save path", color = Color.White)
             GlassTextField(directory, { directory = it }, "Download subdirectory")
@@ -1328,7 +1347,9 @@ private fun SettingsScreen(
                 valueText = if (settings.speedLimitKbps == 0) "Unlimited" else "${settings.speedLimitKbps} KB/s"
             ) { update(settings.copy(speedLimitKbps = it.toInt())) }
         }
+        }
 
+        if (settingsSearch.matchesSettingsFilter("network engine wi-fi http tls work stealing bittorrent")) {
         SettingsSection("Network & Engine") {
             SettingsToggle("Wi-Fi only", settings.wifiOnly) {
                 update(settings.copy(wifiOnly = it))
@@ -1337,7 +1358,9 @@ private fun SettingsScreen(
             EngineStatusRow("Work-stealing engine", "Tokio multi-thread scheduler · active")
             EngineStatusRow("BitTorrent engine", "Available for magnet and .torrent tasks")
         }
+        }
 
+        if (settingsSearch.matchesSettingsFilter("browser privacy search engine ad block ublock filter cache history")) {
         SettingsSection("Browser & uBlock Shield") {
             Text("Default search engine", color = Color.White)
             Box {
@@ -1393,7 +1416,13 @@ private fun SettingsScreen(
                 }
             }
         }
+        }
 
+        if (settingsSearch.matchesSettingsFilter("download plugins mediafire google drive github huggingface hls dash stream resolution bittorrent p2p dht tracker internet archive")) {
+            DownloadPluginsSection(settings, settingsSearch, ::update)
+        }
+
+        if (settingsSearch.matchesSettingsFilter("permissions diagnostics storage notifications battery")) {
         SettingsSection("Permissions & Diagnostics") {
             val storageReady = remember(permissionRefresh) { context.getExternalFilesDir(null) != null }
             val notificationsReady = remember(permissionRefresh) {
@@ -1437,7 +1466,179 @@ private fun SettingsScreen(
                 )
             }
         }
+        }
         message?.let { Text(it, color = Color(0xFFFFB4AB)) }
+    }
+}
+
+private fun String.matchesSettingsFilter(searchableText: String): Boolean {
+    val query = trim().lowercase()
+    val words = Regex("[a-z0-9]+").findAll(query).map { it.value }.toList()
+    return words.isEmpty() || words.all { it in searchableText.lowercase() }
+}
+
+private fun String.matchesPluginFilter(title: String, description: String = ""): Boolean {
+    val words = Regex("[a-z0-9]+").findAll(lowercase()).map { it.value }.toList()
+    if (words.isEmpty() || words.all { it in "download plugins settings" }) return true
+    val searchableText = "$title $description".lowercase()
+    return words.all { it in searchableText }
+}
+
+@Composable
+private fun DownloadPluginsSection(
+    settings: DownloadSettings,
+    searchQuery: String,
+    update: (DownloadSettings) -> Unit
+) {
+    var showResolutions by remember { mutableStateOf(false) }
+    SettingsSection("Download Plugins") {
+        var visibleCount = 0
+        if (searchQuery.matchesPluginFilter(
+                "MediaFire Direct Resolver",
+                "Resolves public MediaFire share links to their CDN URL."
+            )
+        ) {
+            visibleCount++
+        PluginToggle(
+            "MediaFire Direct Resolver",
+            "Resolves public MediaFire share links to their CDN URL.",
+            settings.mediaFireResolverEnabled
+        ) { update(settings.copy(mediaFireResolverEnabled = it)) }
+        }
+        if (searchQuery.matchesPluginFilter(
+                "Google Drive Direct Resolver",
+                "Resolves public file links and handles the large-file confirmation page."
+            )
+        ) {
+            visibleCount++
+        PluginToggle(
+            "Google Drive Direct Resolver",
+            "Resolves public file links and handles the large-file confirmation page.",
+            settings.googleDriveResolverEnabled
+        ) { update(settings.copy(googleDriveResolverEnabled = it)) }
+        }
+        if (searchQuery.matchesPluginFilter(
+                "GitHub & HuggingFace Accelerator",
+                "Uses up to 64 parallel byte-range workers for supported file URLs."
+            )
+        ) {
+            visibleCount++
+        PluginToggle(
+            "GitHub & HuggingFace Accelerator",
+            "Uses up to 64 parallel byte-range workers for supported file URLs.",
+            settings.githubHuggingFaceAcceleratorEnabled
+        ) { update(settings.copy(githubHuggingFaceAcceleratorEnabled = it)) }
+        }
+        if (searchQuery.matchesPluginFilter(
+                "HLS / DASH Stream Plugin",
+                "Enables stream variant selection and the preferred resolution."
+            )
+        ) {
+            visibleCount++
+        PluginToggle(
+            "HLS / DASH Stream Plugin",
+            "Enables stream variant selection and the preferred resolution.",
+            settings.hlsDashPluginEnabled
+        ) { update(settings.copy(hlsDashPluginEnabled = it)) }
+        }
+        if (searchQuery.matchesPluginFilter("Preferred resolution")) {
+            visibleCount++
+        Box {
+            GlassButton("Preferred resolution · ${settings.preferredResolution.label}") {
+                showResolutions = true
+            }
+            DropdownMenu(expanded = showResolutions, onDismissRequest = { showResolutions = false }) {
+                PreferredResolution.entries.forEach { resolution ->
+                    DropdownMenuItem(
+                        text = { Text(resolution.label) },
+                        onClick = {
+                            update(settings.copy(preferredResolution = resolution))
+                            showResolutions = false
+                        }
+                    )
+                }
+            }
+        }
+        }
+        if (searchQuery.matchesPluginFilter(
+                "BitTorrent P2P",
+                "Uses distributed peer discovery for magnet and torrent downloads."
+            )
+        ) {
+            visibleCount++
+        PluginToggle(
+            "BitTorrent P2P",
+            "Uses distributed peer discovery for magnet and torrent downloads.",
+            settings.torrentP2pPluginEnabled
+        ) { update(settings.copy(torrentP2pPluginEnabled = it)) }
+        }
+        if (searchQuery.matchesPluginFilter("DHT peer discovery", "Distributed hash table")) {
+            visibleCount++
+        PluginToggle(
+            "DHT peer discovery",
+            "Find peers through the distributed hash table.",
+            settings.torrentDhtEnabled,
+            active = settings.torrentP2pPluginEnabled
+        ) { update(settings.copy(torrentDhtEnabled = it)) }
+        }
+        if (searchQuery.matchesPluginFilter("Tracker announcements", "Torrent tracker discovery")) {
+            visibleCount++
+        PluginToggle(
+            "Tracker announcements",
+            "Announces torrent downloads to their configured trackers.",
+            settings.torrentTrackerAnnouncementsEnabled,
+            active = settings.torrentP2pPluginEnabled
+        ) { update(settings.copy(torrentTrackerAnnouncementsEnabled = it)) }
+        }
+        if (searchQuery.matchesPluginFilter(
+                "Internet Archive Direct Resolver",
+                "Resolves item pages with a single file or an explicit file selection."
+            )
+        ) {
+            visibleCount++
+        PluginToggle(
+            "Internet Archive Direct Resolver",
+            "Resolves item pages with a single file or an explicit ?file= selection.",
+            settings.internetArchivePluginEnabled
+        ) { update(settings.copy(internetArchivePluginEnabled = it)) }
+        }
+        if (visibleCount == 0) Text("No download plugins match this search.", color = Color.White.copy(alpha = 0.72f))
+    }
+}
+
+@Composable
+private fun PluginToggle(
+    title: String,
+    description: String,
+    enabled: Boolean,
+    active: Boolean = true,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Column(
+        Modifier.fillMaxWidth().glassPanel(RoundedCornerShape(14.dp), 0.72f).padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(title, color = Color.White, modifier = Modifier.weight(1f))
+            Text(
+                if (!active) "INACTIVE" else if (enabled) "ON" else "OFF",
+                color = if (enabled && active) Color(0xFFA5B4FC) else Color.White.copy(alpha = 0.6f),
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.padding(end = 8.dp)
+            )
+            Switch(
+                checked = enabled,
+                onCheckedChange = onCheckedChange,
+                enabled = active,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = Color(0xFF8B9EFF),
+                    uncheckedThumbColor = Color.White.copy(alpha = 0.80f),
+                    uncheckedTrackColor = Color.White.copy(alpha = 0.24f)
+                )
+            )
+        }
+        Text(description, color = Color.White.copy(alpha = 0.72f), style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -1655,6 +1856,17 @@ private fun formatBytes(size: ULong): String {
         unit++
     }
     return "%.1f %s".format(amount, units[unit])
+}
+
+internal fun preferredResolutionRank(label: String, preferred: PreferredResolution): Int {
+    val height = Regex("(\\d{3,4})p", RegexOption.IGNORE_CASE)
+        .find(label)
+        ?.groupValues
+        ?.getOrNull(1)
+        ?.toIntOrNull()
+        ?: return 0
+    val target = preferred.height ?: return height
+    return if (height <= target) height else -height
 }
 
 @Composable

@@ -27,6 +27,7 @@ import com.lumisera.downloader.nativecore.downloadTorrent
 import com.lumisera.downloader.nativecore.cancelDownload
 import com.lumisera.downloader.nativecore.pauseDownload
 import com.lumisera.downloader.nativecore.resumeDownload
+import com.lumisera.downloader.nativecore.resolveDownloadUrl
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
@@ -268,11 +269,30 @@ class DownloadService : Service() {
         if (torrentSource != null) {
             val torrentOutput = File(workDir, "torrent-$taskId")
             val outputPath = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                downloadTorrent(taskId, torrentSource, torrentOutput.absolutePath)
+                downloadTorrent(
+                    taskId,
+                    torrentSource,
+                    torrentOutput.absolutePath,
+                    settings.torrentP2pPluginEnabled && settings.torrentDhtEnabled,
+                    settings.torrentP2pPluginEnabled && settings.torrentTrackerAnnouncementsEnabled
+                )
             }
             return publishTorrentFolder(File(outputPath), settings)
         }
-        val parsed = Uri.parse(url)
+        val resolvedUrl = kotlinx.coroutines.withContext(Dispatchers.IO) {
+            resolveDownloadUrl(
+                url,
+                settings.mediaFireResolverEnabled,
+                settings.googleDriveResolverEnabled,
+                settings.internetArchivePluginEnabled
+            )
+        }
+        val parsed = Uri.parse(resolvedUrl)
+        val isAcceleratedHost = parsed.host?.let {
+            it.equals("github.com", true) || it.endsWith(".github.com", true) ||
+                it.equals("huggingface.co", true) || it.endsWith(".huggingface.co", true)
+        } == true
+        val effectiveThreads = if (settings.githubHuggingFaceAcceleratorEnabled && isAcceleratedHost) 64 else threads
         val isHls = parsed.path.orEmpty().endsWith(".m3u8", ignoreCase = true)
         val isDash = parsed.path.orEmpty().endsWith(".mpd", ignoreCase = true)
         val safeName = sanitizeFileName(title).let { name ->
@@ -289,31 +309,31 @@ class DownloadService : Service() {
             when {
                 isHls -> downloadHls(
                     taskId,
-                    url,
+                    resolvedUrl,
                     temporary.absolutePath,
-                    threads.toUInt(),
+                    effectiveThreads.toUInt(),
                     userAgent,
                     referer,
                     cookie
                 )
                 isDash -> downloadDash(
                     taskId,
-                    url,
+                    resolvedUrl,
                     temporary.absolutePath,
                     dashRepresentationId.orEmpty(),
-                    threads.toUInt(),
+                    effectiveThreads.toUInt(),
                     userAgent,
                     referer,
                     cookie
                 )
                 else -> downloadFile(
                     taskId,
-                    url,
+                    resolvedUrl,
                     temporary.absolutePath,
                     userAgent,
                     referer,
                     cookie,
-                    threads.toUInt(),
+                    effectiveThreads.toUInt(),
                     settings.speedLimitKbps.toUInt()
                 )
             }

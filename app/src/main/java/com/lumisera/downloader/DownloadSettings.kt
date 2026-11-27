@@ -10,8 +10,24 @@ data class DownloadSettings(
     val speedLimitKbps: Int = 0,
     val wifiOnly: Boolean = false,
     val adBlockEnabled: Boolean = true,
-    val searchEngine: SearchEngine = SearchEngine.GOOGLE
+    val searchEngine: SearchEngine = SearchEngine.GOOGLE,
+    val mediaFireResolverEnabled: Boolean = true,
+    val googleDriveResolverEnabled: Boolean = true,
+    val githubHuggingFaceAcceleratorEnabled: Boolean = true,
+    val hlsDashPluginEnabled: Boolean = true,
+    val preferredResolution: PreferredResolution = PreferredResolution.BEST,
+    val torrentP2pPluginEnabled: Boolean = true,
+    val torrentDhtEnabled: Boolean = true,
+    val torrentTrackerAnnouncementsEnabled: Boolean = true,
+    val internetArchivePluginEnabled: Boolean = true
 )
+
+enum class PreferredResolution(val label: String, val height: Int?) {
+    BEST("Best", null),
+    P1080("1080p", 1080),
+    P720("720p", 720),
+    P480("480p", 480)
+}
 
 enum class SearchEngine(val label: String, val homepageUrl: String, val urlPrefix: String) {
     DUCKDUCKGO("DuckDuckGo", "https://duckduckgo.com/", "https://duckduckgo.com/?q="),
@@ -34,7 +50,18 @@ object DownloadSettingsStore {
             speedLimitKbps = preferences.getInt("speedLimitKbps", 0).coerceIn(0, 1_000_000),
             wifiOnly = preferences.getBoolean("wifiOnly", false),
             adBlockEnabled = preferences.getBoolean("adBlockEnabled", true),
-            searchEngine = SearchEngine.entries.firstOrNull { it.name == rawEngine } ?: SearchEngine.GOOGLE
+            searchEngine = SearchEngine.entries.firstOrNull { it.name == rawEngine } ?: SearchEngine.GOOGLE,
+            mediaFireResolverEnabled = preferences.getBoolean("mediaFireResolverEnabled", true),
+            googleDriveResolverEnabled = preferences.getBoolean("googleDriveResolverEnabled", true),
+            githubHuggingFaceAcceleratorEnabled = preferences.getBoolean("githubHuggingFaceAcceleratorEnabled", true),
+            hlsDashPluginEnabled = preferences.getBoolean("hlsDashPluginEnabled", true),
+            preferredResolution = PreferredResolution.entries.firstOrNull {
+                it.name == preferences.getString("preferredResolution", PreferredResolution.BEST.name)
+            } ?: PreferredResolution.BEST,
+            torrentP2pPluginEnabled = preferences.getBoolean("torrentP2pPluginEnabled", true),
+            torrentDhtEnabled = preferences.getBoolean("torrentDhtEnabled", true),
+            torrentTrackerAnnouncementsEnabled = preferences.getBoolean("torrentTrackerAnnouncementsEnabled", true),
+            internetArchivePluginEnabled = preferences.getBoolean("internetArchivePluginEnabled", true)
         )
     }
 
@@ -53,6 +80,18 @@ object DownloadSettingsStore {
                 .putBoolean("wifiOnly", settings.wifiOnly)
                 .putBoolean("adBlockEnabled", settings.adBlockEnabled)
                 .putString("searchEngine", settings.searchEngine.name)
+                .putBoolean("mediaFireResolverEnabled", settings.mediaFireResolverEnabled)
+                .putBoolean("googleDriveResolverEnabled", settings.googleDriveResolverEnabled)
+                .putBoolean("githubHuggingFaceAcceleratorEnabled", settings.githubHuggingFaceAcceleratorEnabled)
+                .putBoolean("hlsDashPluginEnabled", settings.hlsDashPluginEnabled)
+                .putString("preferredResolution", settings.preferredResolution.name)
+                .putBoolean("torrentP2pPluginEnabled", settings.torrentP2pPluginEnabled)
+                .putBoolean("torrentDhtEnabled", settings.torrentDhtEnabled)
+                .putBoolean(
+                    "torrentTrackerAnnouncementsEnabled",
+                    settings.torrentTrackerAnnouncementsEnabled
+                )
+                .putBoolean("internetArchivePluginEnabled", settings.internetArchivePluginEnabled)
                 .commit()
         ) { "Failed to save download settings" }
     }

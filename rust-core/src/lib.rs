@@ -574,6 +574,346 @@ fn attach_same_origin_cookie(
     request
 }
 
+#[uniffi::export]
+pub fn resolve_download_url(
+    url: String,
+    mediafire_enabled: bool,
+    google_drive_enabled: bool,
+    internet_archive_enabled: bool,
+) -> Result<String, CoreError> {
+    runtime()?.block_on(async {
+        let parsed = Url::parse(&url).map_err(|error| CoreError::InvalidUrl(error.to_string()))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(CoreError::InvalidUrl(
+                "Only HTTP and HTTPS URLs can be resolved".into(),
+            ));
+        }
+        let host = parsed.host_str().unwrap_or_default();
+        if mediafire_enabled
+            && is_site_or_subdomain(host, "mediafire.com")
+            && parsed.path().starts_with("/file/")
+        {
+            return resolve_mediafire_url(parsed).await;
+        }
+        if google_drive_enabled && is_site_or_subdomain(host, "drive.google.com") {
+            if let Some(file_id) = google_drive_file_id(&parsed) {
+                return resolve_google_drive_url(file_id).await;
+            }
+        }
+        if internet_archive_enabled
+            && is_site_or_subdomain(host, "archive.org")
+            && parsed.path().starts_with("/details/")
+        {
+            return resolve_archive_url(parsed).await;
+        }
+        Ok(url)
+    })
+}
+
+fn is_site_or_subdomain(host: &str, domain: &str) -> bool {
+    host.eq_ignore_ascii_case(domain)
+        || host
+            .to_ascii_lowercase()
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn google_drive_file_id(url: &Url) -> Option<String> {
+    let segments = url.path_segments()?.collect::<Vec<_>>();
+    if let Some(index) = segments.iter().position(|segment| *segment == "d") {
+        if let Some(file_id) = segments.get(index + 1).filter(|id| !id.is_empty()) {
+            return Some((*file_id).to_owned());
+        }
+    }
+    url.query_pairs()
+        .find_map(|(key, value)| (key == "id" && !value.is_empty()).then(|| value.into_owned()))
+}
+
+async fn resolve_mediafire_url(url: Url) -> Result<String, CoreError> {
+    let http = client(None, None)?;
+    let response = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| CoreError::Download(format!("MediaFire page request failed: {error}")))?
+        .error_for_status()
+        .map_err(|error| CoreError::Download(format!("MediaFire page request failed: {error}")))?;
+    let final_url = response.url().clone();
+    if !response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("text/html"))
+    {
+        if final_url.scheme() != "https"
+            || !final_url
+                .host_str()
+                .is_some_and(|host| is_site_or_subdomain(host, "mediafire.com"))
+        {
+            return Err(CoreError::Download(
+                "MediaFire redirected to an unexpected download host".into(),
+            ));
+        }
+        return Ok(final_url.to_string());
+    }
+    let html = read_html_limited(response, 2 * 1024 * 1024).await?;
+    let button = html
+        .find("id=\"downloadButton\"")
+        .or_else(|| html.find("id='downloadButton'"))
+        .ok_or_else(|| CoreError::Download("MediaFire download button was not found".into()))?;
+    let anchor_start = html[..button]
+        .rfind("<a")
+        .ok_or_else(|| CoreError::Download("MediaFire download link was not found".into()))?;
+    let anchor_end = html[button..]
+        .find('>')
+        .map(|end| button + end)
+        .ok_or_else(|| CoreError::Download("MediaFire download link was malformed".into()))?;
+    let tag = &html[anchor_start..=anchor_end];
+    let direct = html_attribute(tag, "href").ok_or_else(|| {
+        CoreError::Download("MediaFire direct download URL was not present".into())
+    })?;
+    let direct = decode_basic_html_entities(&direct);
+    let direct_url = final_url
+        .join(&direct)
+        .map_err(|error| CoreError::Download(error.to_string()))?;
+    if direct_url.scheme() != "https"
+        || !direct_url
+            .host_str()
+            .is_some_and(|host| is_site_or_subdomain(host, "mediafire.com"))
+    {
+        return Err(CoreError::Download(
+            "MediaFire returned an unexpected download host".into(),
+        ));
+    }
+    Ok(direct_url.to_string())
+}
+
+async fn resolve_google_drive_url(file_id: String) -> Result<String, CoreError> {
+    let http = client(None, None)?;
+    let mut request_url = Url::parse("https://drive.google.com/uc")
+        .map_err(|error| CoreError::InvalidUrl(error.to_string()))?;
+    request_url
+        .query_pairs_mut()
+        .append_pair("export", "download")
+        .append_pair("id", &file_id);
+    let response = http
+        .get(request_url.clone())
+        .send()
+        .await
+        .map_err(|error| CoreError::Download(format!("Google Drive request failed: {error}")))?
+        .error_for_status()
+        .map_err(|error| CoreError::Download(format!("Google Drive request failed: {error}")))?;
+    let cookies = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|value| value.split(';').next())
+        .filter(|value| value.contains('='))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if !is_html_response(&response) {
+        return validate_google_drive_download(response.url());
+    }
+    let html = decode_basic_html_entities(&read_html_limited(response, 2 * 1024 * 1024).await?);
+    let confirmation = html
+        .find("confirm=")
+        .and_then(|index| {
+            let value = &html[index + "confirm=".len()..];
+            let token = value
+                .split(|character: char| {
+                    matches!(character, '&' | '"' | '\'' | '<' | '>' | ' ' | '#')
+                })
+                .next()
+                .unwrap_or_default();
+            (!token.is_empty()).then(|| token.to_owned())
+        })
+        .ok_or_else(|| {
+            CoreError::Download(
+                "Google Drive did not provide a public download confirmation; check sharing access"
+                    .into(),
+            )
+        })?;
+    request_url
+        .query_pairs_mut()
+        .append_pair("confirm", &confirmation);
+    let mut request = http.get(request_url);
+    if !cookies.is_empty() {
+        request = request.header(header::COOKIE, cookies);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| CoreError::Download(format!("Google Drive confirmation failed: {error}")))?
+        .error_for_status()
+        .map_err(|error| {
+            CoreError::Download(format!("Google Drive confirmation failed: {error}"))
+        })?;
+    if is_html_response(&response) {
+        return Err(CoreError::Download(
+            "Google Drive returned another confirmation page instead of a file".into(),
+        ));
+    }
+    validate_google_drive_download(response.url())
+}
+
+fn validate_google_drive_download(url: &Url) -> Result<String, CoreError> {
+    let host = url.host_str().unwrap_or_default();
+    if url.scheme() != "https"
+        || !(is_site_or_subdomain(host, "google.com")
+            || is_site_or_subdomain(host, "googleusercontent.com"))
+    {
+        return Err(CoreError::Download(
+            "Google Drive returned an unexpected download host".into(),
+        ));
+    }
+    Ok(url.to_string())
+}
+
+async fn resolve_archive_url(url: Url) -> Result<String, CoreError> {
+    let segments = url
+        .path_segments()
+        .map(|segments| segments.collect::<Vec<_>>())
+        .unwrap_or_default();
+    let identifier = segments
+        .get(1)
+        .filter(|identifier| !identifier.is_empty() && **identifier != ".." && **identifier != ".")
+        .ok_or_else(|| {
+            CoreError::InvalidUrl("Internet Archive item identifier is missing".into())
+        })?;
+    let selected_file = url
+        .query_pairs()
+        .find_map(|(key, value)| (key == "file" && !value.is_empty()).then(|| value.into_owned()));
+    let file = if let Some(file) = selected_file {
+        file
+    } else {
+        let metadata_url = Url::parse(&format!("https://archive.org/metadata/{identifier}"))
+            .map_err(|error| CoreError::InvalidUrl(error.to_string()))?;
+        let response = provider_client()?
+            .get(metadata_url)
+            .send()
+            .await
+            .map_err(|error| {
+                CoreError::Download(format!("Internet Archive metadata failed: {error}"))
+            })?
+            .error_for_status()
+            .map_err(|error| {
+                CoreError::Download(format!("Internet Archive metadata failed: {error}"))
+            })?;
+        let metadata: serde_json::Value = response.json().await.map_err(|error| {
+            CoreError::Download(format!("Invalid Internet Archive metadata: {error}"))
+        })?;
+        let main_file = metadata
+            .get("metadata")
+            .and_then(|value| value.get("mainfile"))
+            .and_then(serde_json::Value::as_str);
+        let files = metadata
+            .get("files")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| CoreError::Download("Internet Archive item has no file list".into()))?;
+        let candidates = files
+            .iter()
+            .filter_map(|entry| entry.get("name").and_then(serde_json::Value::as_str))
+            .filter(|name| !name.starts_with("__ia_thumb") && !name.ends_with("_meta.xml"))
+            .collect::<Vec<_>>();
+        if let Some(main_file) = main_file.filter(|name| candidates.contains(name)) {
+            main_file.to_owned()
+        } else if candidates.len() == 1 {
+            candidates[0].to_owned()
+        } else {
+            return Err(CoreError::Download(
+                "This Internet Archive item has multiple files; add ?file=<filename> to the item URL"
+                    .into(),
+            ));
+        }
+    };
+    archive_download_url(identifier, &file)
+}
+
+fn archive_download_url(identifier: &str, file: &str) -> Result<String, CoreError> {
+    if identifier.is_empty() || identifier == "." || identifier == ".." {
+        return Err(CoreError::InvalidUrl(
+            "Internet Archive item identifier is invalid".into(),
+        ));
+    }
+    let file_segments = file.split('/').collect::<Vec<_>>();
+    if file_segments.is_empty()
+        || file_segments
+            .iter()
+            .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
+    {
+        return Err(CoreError::InvalidUrl(
+            "Internet Archive file name contains an invalid path".into(),
+        ));
+    }
+    let mut direct = Url::parse("https://archive.org/download/")
+        .map_err(|error| CoreError::InvalidUrl(error.to_string()))?;
+    {
+        let mut path = direct
+            .path_segments_mut()
+            .map_err(|_| CoreError::InvalidUrl("Invalid Internet Archive download URL".into()))?;
+        path.pop_if_empty();
+        path.push(identifier);
+        for segment in file_segments {
+            path.push(segment);
+        }
+    }
+    Ok(direct.to_string())
+}
+
+fn is_html_response(response: &reqwest::Response) -> bool {
+    response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("text/html"))
+}
+
+async fn read_html_limited(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, CoreError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| CoreError::Download(error.to_string()))?
+    {
+        if body.len() + chunk.len() > max_bytes {
+            return Err(CoreError::Download(
+                "The share page exceeded the supported size limit".into(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|error| CoreError::Download(error.to_string()))
+}
+
+fn html_attribute(tag: &str, name: &str) -> Option<String> {
+    let mut rest = tag;
+    while let Some(index) = rest.find(name) {
+        rest = &rest[index + name.len()..];
+        let after_space = rest.trim_start();
+        let after_equals = after_space.strip_prefix('=')?.trim_start();
+        let quote = after_equals.chars().next()?;
+        if !matches!(quote, '"' | '\'') {
+            continue;
+        }
+        return after_equals[quote.len_utf8()..]
+            .find(quote)
+            .map(|end| after_equals[quote.len_utf8()..][..end].to_owned());
+    }
+    None
+}
+
+fn decode_basic_html_entities(value: &str) -> String {
+    value
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
 #[allow(clippy::too_many_arguments)]
 #[uniffi::export]
 pub fn download_file(
@@ -641,12 +981,16 @@ pub fn download_torrent(
     task_id: String,
     source: String,
     output_folder: String,
+    dht_enabled: bool,
+    trackers_enabled: bool,
 ) -> Result<String, CoreError> {
     let runtime = runtime()?;
     let task = register_task(&task_id)?;
     let result = runtime.block_on(download_torrent_inner(
         source,
         PathBuf::from(output_folder),
+        dht_enabled,
+        trackers_enabled,
         task.clone(),
     ));
     unregister_task(&task_id, &task);
@@ -656,6 +1000,8 @@ pub fn download_torrent(
 async fn download_torrent_inner(
     source: String,
     output_folder: PathBuf,
+    dht_enabled: bool,
+    trackers_enabled: bool,
     task: Arc<DownloadTask>,
 ) -> Result<String, CoreError> {
     if source.trim().is_empty() {
@@ -669,6 +1015,8 @@ async fn download_torrent_inner(
     let session = Session::new_with_opts(
         output_folder.clone(),
         SessionOptions {
+            dht: dht_enabled.then(Default::default),
+            disable_trackers: !trackers_enabled,
             fastresume: true,
             persistence: Some(SessionPersistenceConfig::Json {
                 folder: Some(output_folder.join(".lumisera-session")),
@@ -2642,6 +2990,64 @@ mod tests {
         net::TcpListener,
         thread,
     };
+
+    #[test]
+    fn identifies_google_drive_share_link_forms() {
+        let file_link = Url::parse("https://drive.google.com/file/d/file-id/view").unwrap();
+        let open_link = Url::parse("https://drive.google.com/open?id=another-id").unwrap();
+        assert_eq!(google_drive_file_id(&file_link).as_deref(), Some("file-id"));
+        assert_eq!(
+            google_drive_file_id(&open_link).as_deref(),
+            Some("another-id")
+        );
+        assert!(google_drive_file_id(
+            &Url::parse("https://drive.google.com/drive/folders/folder-id").unwrap()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn extracts_mediafire_anchor_attributes_and_html_entities() {
+        let html = r#"<a id="downloadButton" href="https://download.mediafire.com/file?x=1&amp;y=2">Download</a>"#;
+        let start = html.find("id=\"downloadButton\"").unwrap();
+        let anchor =
+            &html[html[..start].rfind("<a").unwrap()..=html[start..].find('>').unwrap() + start];
+        let href = html_attribute(anchor, "href").unwrap();
+        assert_eq!(
+            decode_basic_html_entities(&href),
+            "https://download.mediafire.com/file?x=1&y=2"
+        );
+    }
+
+    #[test]
+    fn constructs_safe_internet_archive_download_urls() {
+        assert_eq!(
+            archive_download_url("example-item", "video files/main.mp4").unwrap(),
+            "https://archive.org/download/example-item/video%20files/main.mp4"
+        );
+        assert!(archive_download_url("example-item", "../private.mp4").is_err());
+        assert!(archive_download_url("..", "video.mp4").is_err());
+    }
+
+    #[test]
+    fn validates_resolver_host_suffixes_and_google_download_hosts() {
+        assert!(is_site_or_subdomain(
+            "download.mediafire.com",
+            "mediafire.com"
+        ));
+        assert!(!is_site_or_subdomain(
+            "mediafire.com.evil.test",
+            "mediafire.com"
+        ));
+        assert!(validate_google_drive_download(
+            &Url::parse("https://drive.usercontent.google.com/download?id=file").unwrap()
+        )
+        .is_ok());
+        assert!(validate_google_drive_download(
+            &Url::parse("https://drive.google.com.evil.test/download").unwrap()
+        )
+        .is_err());
+    }
 
     #[test]
     fn resolves_relative_hls_segments_in_order() {
