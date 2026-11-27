@@ -8,6 +8,11 @@ data class DownloadSettings(
     val maxConcurrent: Int = 3,
     val defaultThreads: Int = 8,
     val speedLimitKbps: Int = 0,
+    val duplicateFilePolicy: DuplicateFilePolicy = DuplicateFilePolicy.KEEP_BOTH,
+    val removeMissingTasks: Boolean = false,
+    val autoSpeedUp: Boolean = false,
+    val minimumReassignmentSize: MinimumReassignmentSize = MinimumReassignmentSize.KB256,
+    val preserveModificationTime: Boolean = false,
     val wifiOnly: Boolean = false,
     val adBlockEnabled: Boolean = true,
     val searchEngine: SearchEngine = SearchEngine.GOOGLE,
@@ -21,6 +26,30 @@ data class DownloadSettings(
     val torrentTrackerAnnouncementsEnabled: Boolean = true,
     val internetArchivePluginEnabled: Boolean = true
 )
+
+enum class DuplicateFilePolicy(val label: String) {
+    KEEP_BOTH("Keep both"),
+    OVERWRITE("Overwrite"),
+    SKIP("Skip")
+}
+
+enum class MinimumReassignmentSize(val label: String, val bytes: Long) {
+    KB128("128 KB", 128L * 1024),
+    KB256("256 KB", 256L * 1024),
+    KB512("512 KB", 512L * 1024),
+    MB1("1 MB", 1024L * 1024)
+}
+
+internal fun downloadPathForDocumentId(documentId: String): String? {
+    val downloadsRoot = "primary:Download"
+    if (documentId == downloadsRoot) return "Download"
+    if (!documentId.startsWith("$downloadsRoot/")) return null
+
+    val subdirectory = documentId.removePrefix("$downloadsRoot/")
+    val segments = subdirectory.split('/')
+    if (segments.any { it.isBlank() || it == "." || it == ".." }) return null
+    return "Download/$subdirectory"
+}
 
 enum class PreferredResolution(val label: String, val height: Int?) {
     BEST("Best", null),
@@ -48,6 +77,18 @@ object DownloadSettingsStore {
             maxConcurrent = preferences.getInt("maxConcurrent", 3).coerceIn(1, 10),
             defaultThreads = preferences.getInt("defaultThreads", 8).coerceIn(1, 64),
             speedLimitKbps = preferences.getInt("speedLimitKbps", 0).coerceIn(0, 1_000_000),
+            duplicateFilePolicy = DuplicateFilePolicy.entries.firstOrNull {
+                it.name == preferences.getString("duplicateFilePolicy", DuplicateFilePolicy.KEEP_BOTH.name)
+            } ?: DuplicateFilePolicy.KEEP_BOTH,
+            removeMissingTasks = preferences.getBoolean("removeMissingTasks", false),
+            autoSpeedUp = preferences.getBoolean("autoSpeedUp", false),
+            minimumReassignmentSize = MinimumReassignmentSize.entries.firstOrNull {
+                it.name == preferences.getString(
+                    "minimumReassignmentSize",
+                    MinimumReassignmentSize.KB256.name
+                )
+            } ?: MinimumReassignmentSize.KB256,
+            preserveModificationTime = preferences.getBoolean("preserveModificationTime", false),
             wifiOnly = preferences.getBoolean("wifiOnly", false),
             adBlockEnabled = preferences.getBoolean("adBlockEnabled", true),
             searchEngine = SearchEngine.entries.firstOrNull { it.name == rawEngine } ?: SearchEngine.GOOGLE,
@@ -66,8 +107,15 @@ object DownloadSettingsStore {
     }
 
     fun write(context: Context, settings: DownloadSettings) {
-        require(settings.saveDirectory.startsWith("Download/"))
-        require(settings.saveDirectory.split('/').none { it == ".." || it.isBlank() })
+        require(
+            settings.saveDirectory == "Download" ||
+                settings.saveDirectory.startsWith("Download/")
+        )
+        require(
+            settings.saveDirectory.split('/').none {
+                it == ".." || it == "." || it.isBlank()
+            }
+        )
         require(settings.maxConcurrent in 1..10)
         require(settings.defaultThreads in 1..64)
         require(settings.speedLimitKbps in 0..1_000_000)
@@ -77,6 +125,11 @@ object DownloadSettingsStore {
                 .putInt("maxConcurrent", settings.maxConcurrent)
                 .putInt("defaultThreads", settings.defaultThreads)
                 .putInt("speedLimitKbps", settings.speedLimitKbps)
+                .putString("duplicateFilePolicy", settings.duplicateFilePolicy.name)
+                .putBoolean("removeMissingTasks", settings.removeMissingTasks)
+                .putBoolean("autoSpeedUp", settings.autoSpeedUp)
+                .putString("minimumReassignmentSize", settings.minimumReassignmentSize.name)
+                .putBoolean("preserveModificationTime", settings.preserveModificationTime)
                 .putBoolean("wifiOnly", settings.wifiOnly)
                 .putBoolean("adBlockEnabled", settings.adBlockEnabled)
                 .putString("searchEngine", settings.searchEngine.name)

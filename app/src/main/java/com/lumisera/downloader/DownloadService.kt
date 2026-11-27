@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.ContentUris
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.net.ConnectivityManager
@@ -168,10 +169,24 @@ class DownloadService : Service() {
                 )
                 DownloadHistory.put(
                     this@DownloadService,
-                    DownloadRecord(id, title, url, "Completed", resultUri.toString(), System.currentTimeMillis(), null)
+                    DownloadRecord(
+                        id,
+                        title,
+                        url,
+                        if (resultUri == null) "Skipped" else "Completed",
+                        resultUri?.toString(),
+                        System.currentTimeMillis(),
+                        null,
+                        resultUri?.toString()?.let {
+                            DownloadHistory.outputLocation(this@DownloadService, it)
+                        }
+                    )
                 )
                 getSystemService(NotificationManager::class.java)
-                    .notify(NOTIFICATION_ID, notification("Saved $title"))
+                    .notify(
+                        NOTIFICATION_ID,
+                        notification(if (resultUri == null) "Skipped existing file: $title" else "Saved $title")
+                    )
             } catch (error: Exception) {
                 if (DownloadHistory.all(this@DownloadService).firstOrNull { it.id == id }?.state != "Cancelled") {
                     DownloadHistory.put(
@@ -261,7 +276,7 @@ class DownloadService : Service() {
         threads: Int,
         dashRepresentationId: String?,
         settings: DownloadSettings
-    ): Uri {
+    ): Uri? {
         val workDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
             ?: throw IOException("App download storage is unavailable")
         if (!workDir.exists() && !workDir.mkdirs()) throw IOException("Cannot create download directory")
@@ -292,7 +307,15 @@ class DownloadService : Service() {
             it.equals("github.com", true) || it.endsWith(".github.com", true) ||
                 it.equals("huggingface.co", true) || it.endsWith(".huggingface.co", true)
         } == true
-        val effectiveThreads = if (settings.githubHuggingFaceAcceleratorEnabled && isAcceleratedHost) 64 else threads
+        val effectiveThreads = if (
+            settings.autoSpeedUp ||
+            !settings.githubHuggingFaceAcceleratorEnabled ||
+            !isAcceleratedHost
+        ) {
+            threads
+        } else {
+            64
+        }
         val isHls = parsed.path.orEmpty().endsWith(".m3u8", ignoreCase = true)
         val isDash = parsed.path.orEmpty().endsWith(".mpd", ignoreCase = true)
         val safeName = sanitizeFileName(title).let { name ->
@@ -304,7 +327,7 @@ class DownloadService : Service() {
                 else -> name
             }
         }
-        val temporary = File(workDir, safeName)
+        val temporary = File(workDir, "$taskId/$safeName")
         val path = kotlinx.coroutines.withContext(Dispatchers.IO) {
             when {
                 isHls -> downloadHls(
@@ -334,7 +357,10 @@ class DownloadService : Service() {
                     referer,
                     cookie,
                     effectiveThreads.toUInt(),
-                    settings.speedLimitKbps.toUInt()
+                    settings.speedLimitKbps.toUInt(),
+                    settings.autoSpeedUp,
+                    settings.minimumReassignmentSize.bytes.toULong(),
+                    settings.preserveModificationTime
                 )
             }
         }
@@ -344,40 +370,17 @@ class DownloadService : Service() {
         val extension = source.extension.lowercase()
         val mime = if (isHls) "video/mp2t" else if (isDash) "video/mp4" else
             MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, safeName)
-            put(MediaStore.Downloads.MIME_TYPE, mime)
-            put(MediaStore.Downloads.RELATIVE_PATH, settings.saveDirectory)
-            put(MediaStore.Downloads.IS_PENDING, 1)
-        }
-        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            ?: throw IOException("Unable to create the Downloads entry")
-        var published = false
-        try {
-            val output = contentResolver.openOutputStream(uri, "w")
-                ?: throw IOException("Unable to open the Downloads entry")
-            FileInputStream(source).use { input ->
-                output.use { input.copyTo(it) }
-            }
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            if (contentResolver.update(uri, values, null, null) != 1) {
-                throw IOException("Unable to publish the downloaded file")
-            }
-            published = true
-        } catch (error: Exception) {
-            contentResolver.delete(uri, null, null)
-            throw error
-        } finally {
-            if (published) {
-                source.delete()
-                File("$path.part").delete()
-            }
+        val uri = publishFile(source, safeName, settings.saveDirectory, mime, settings)
+        source.delete()
+        File("$path.part").delete()
+        source.parentFile?.delete()
+        if (uri == null) {
+            return null
         }
         return uri
     }
 
-    private fun publishTorrentFolder(root: File, settings: DownloadSettings): Uri {
+    private fun publishTorrentFolder(root: File, settings: DownloadSettings): Uri? {
         val canonicalRoot = root.canonicalFile
         if (!canonicalRoot.isDirectory) throw IOException("Torrent output directory is missing")
         val files = canonicalRoot.walkTopDown()
@@ -402,33 +405,113 @@ class DownloadService : Service() {
             val mime = MimeTypeMap.getSingleton()
                 .getMimeTypeFromExtension(source.extension.lowercase())
                 ?: "application/octet-stream"
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, sanitizeFileName(source.name))
-                put(MediaStore.Downloads.MIME_TYPE, mime)
-                put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IOException("Unable to create a Downloads entry for ${source.name}")
-            try {
-                val output = contentResolver.openOutputStream(uri, "w")
-                    ?: throw IOException("Unable to open the Downloads entry for ${source.name}")
-                FileInputStream(source).use { input -> output.use { input.copyTo(it) } }
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                if (contentResolver.update(uri, values, null, null) != 1) {
-                    throw IOException("Unable to publish ${source.name}")
-                }
-                if (firstUri == null) firstUri = uri
-            } catch (error: Exception) {
-                contentResolver.delete(uri, null, null)
-                throw error
-            }
+            val uri = publishFile(
+                source,
+                sanitizeFileName(source.name),
+                relativePath,
+                mime,
+                settings,
+                applySourceModificationTime = false
+            )
+            if (firstUri == null && uri != null) firstUri = uri
         }
         if (!canonicalRoot.deleteRecursively() && canonicalRoot.exists()) {
             throw IOException("Torrent files were published but temporary files could not be removed")
         }
-        return firstUri ?: throw IOException("Torrent completed without publishable files")
+        return firstUri
+    }
+
+    private fun publishFile(
+        source: File,
+        requestedName: String,
+        relativePath: String,
+        mime: String,
+        settings: DownloadSettings,
+        applySourceModificationTime: Boolean = settings.preserveModificationTime
+    ): Uri? = synchronized(PUBLISH_LOCK) {
+        val existing = findDownloads(requestedName, relativePath)
+        if (existing.isNotEmpty() && settings.duplicateFilePolicy == DuplicateFilePolicy.SKIP) {
+            return@synchronized null
+        }
+        val displayName = when (settings.duplicateFilePolicy) {
+            DuplicateFilePolicy.KEEP_BOTH -> uniqueName(requestedName, relativePath)
+            DuplicateFilePolicy.OVERWRITE,
+            DuplicateFilePolicy.SKIP -> requestedName
+        }
+        val hasExistingOverwrite = existing.isNotEmpty() &&
+            settings.duplicateFilePolicy == DuplicateFilePolicy.OVERWRITE
+        val stagingName = if (hasExistingOverwrite) {
+            ".lumisera-${UUID.randomUUID()}.pending"
+        } else {
+            displayName
+        }
+        val normalizedPath = relativePath.trimEnd('/') + "/"
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, stagingName)
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.RELATIVE_PATH, normalizedPath)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IOException("Unable to create the Downloads entry")
+        try {
+            val output = contentResolver.openOutputStream(uri, "w")
+                ?: throw IOException("Unable to open the Downloads entry")
+            FileInputStream(source).use { input -> output.use { input.copyTo(it) } }
+            if (hasExistingOverwrite) {
+                existing.forEach { oldUri ->
+                    if (contentResolver.delete(oldUri, null, null) != 1) {
+                        throw IOException("Unable to replace the existing file $requestedName")
+                    }
+                }
+            }
+            values.clear()
+            values.put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+            if (applySourceModificationTime && source.lastModified() > 0L) {
+                values.put(MediaStore.MediaColumns.DATE_MODIFIED, source.lastModified() / 1000)
+            }
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            if (contentResolver.update(uri, values, null, null) != 1) {
+                throw IOException("Unable to publish $displayName")
+            }
+            uri
+        } catch (error: Exception) {
+            contentResolver.delete(uri, null, null)
+            throw error
+        }
+    }
+
+    private fun findDownloads(displayName: String, relativePath: String): List<Uri> {
+        val uris = mutableListOf<Uri>()
+        val cursor = contentResolver.query(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.MediaColumns._ID),
+            "${MediaStore.Downloads.DISPLAY_NAME}=? AND ${MediaStore.Downloads.RELATIVE_PATH}=?",
+            arrayOf(displayName, relativePath.trimEnd('/') + "/"),
+            null
+        ) ?: throw IOException("Unable to check for existing Downloads files")
+        cursor.use {
+            while (it.moveToNext()) {
+                uris += ContentUris.withAppendedId(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    it.getLong(0)
+                )
+            }
+        }
+        return uris
+    }
+
+    private fun uniqueName(requestedName: String, relativePath: String): String {
+        if (findDownloads(requestedName, relativePath).isEmpty()) return requestedName
+        val dot = requestedName.lastIndexOf('.').takeIf { it > 0 }
+        val stem = if (dot == null) requestedName else requestedName.substring(0, dot)
+        val extension = if (dot == null) "" else requestedName.substring(dot)
+        var index = 1
+        while (true) {
+            val candidate = "$stem ($index)$extension"
+            if (findDownloads(candidate, relativePath).isEmpty()) return candidate
+            index++
+        }
     }
 
     private fun notification(message: String): Notification {
@@ -476,6 +559,7 @@ class DownloadService : Service() {
         private const val EXTRA_THREADS = "threads"
         private const val EXTRA_TORRENT_FILE = "torrent_file"
         private const val EXTRA_DASH_REPRESENTATION_ID = "dash_representation_id"
+        private val PUBLISH_LOCK = Any()
 
         fun enqueue(
             context: Context,

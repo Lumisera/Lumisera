@@ -4,7 +4,7 @@ use std::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     sync::Arc,
     sync::OnceLock,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
@@ -246,12 +246,19 @@ struct HttpDownloadOptions {
     cookie: Option<String>,
     threads: u32,
     speed_limit_kbps: u32,
+    auto_speed_up: bool,
+    minimum_steal_size: u64,
+    preserve_modification_time: bool,
 }
 
 struct RangeTransferOptions {
     speed_limiter: Option<Arc<SpeedLimiter>>,
     cookie: Option<header::HeaderValue>,
     task: Arc<DownloadTask>,
+    auto_speed_up: bool,
+    minimum_steal_size: u64,
+    preserve_modification_time: bool,
+    last_modified: Option<SystemTime>,
 }
 
 struct DashDownloadOptions {
@@ -294,6 +301,11 @@ struct RangeScheduler {
     active: HashMap<usize, ActiveRange>,
     target_chunk_size: u64,
     minimum_steal_size: u64,
+    max_workers: usize,
+    active_worker_limit: usize,
+    auto_speed_up: bool,
+    finished: bool,
+    last_modified: Option<SystemTime>,
     checkpoint_file: PathBuf,
     next_lease_id: u64,
     notify: Arc<Notify>,
@@ -925,6 +937,9 @@ pub fn download_file(
     cookie: Option<String>,
     threads: u32,
     speed_limit_kbps: u32,
+    auto_speed_up: bool,
+    minimum_steal_size: u64,
+    preserve_modification_time: bool,
 ) -> Result<String, CoreError> {
     let runtime = runtime()?;
     let task = register_task(&task_id)?;
@@ -938,6 +953,9 @@ pub fn download_file(
             cookie,
             threads,
             speed_limit_kbps,
+            auto_speed_up,
+            minimum_steal_size,
+            preserve_modification_time,
         },
         task.clone(),
     ));
@@ -1132,7 +1150,9 @@ async fn download(
     let cookie = cookie_header(options.cookie.as_deref())?;
     let speed_limiter = SpeedLimiter::new(options.speed_limit_kbps);
     if options.threads > 1 {
-        if let Some(size) = probe_range_support(&client, &parsed, cookie.as_ref(), &task).await? {
+        if let Some((size, last_modified)) =
+            probe_range_support(&client, &parsed, cookie.as_ref(), &task).await?
+        {
             if size > 1 {
                 return download_ranges(
                     client,
@@ -1144,6 +1164,10 @@ async fn download(
                         speed_limiter,
                         cookie,
                         task,
+                        auto_speed_up: options.auto_speed_up,
+                        minimum_steal_size: options.minimum_steal_size,
+                        preserve_modification_time: options.preserve_modification_time,
+                        last_modified,
                     },
                 )
                 .await;
@@ -1208,6 +1232,7 @@ async fn download(
         let response = response
             .error_for_status()
             .map_err(|error| CoreError::Download(error.to_string()))?;
+        let last_modified = response_last_modified(response.headers());
         let expected = response.content_length().map(|length| length + offset);
         let started = Instant::now();
         file.seek(std::io::SeekFrom::Start(offset))
@@ -1273,6 +1298,9 @@ async fn download(
         tokio::fs::rename(&part, &target)
             .await
             .map_err(|error| CoreError::File(error.to_string()))?;
+        if options.preserve_modification_time {
+            set_file_modification_time(&target, last_modified)?;
+        }
         return Ok(target.to_string_lossy().into_owned());
     }
     Err(CoreError::Download("Retry limit reached".into()))
@@ -1312,7 +1340,7 @@ async fn probe_range_support(
     url: &Url,
     cookie: Option<&header::HeaderValue>,
     task: &DownloadTask,
-) -> Result<Option<u64>, CoreError> {
+) -> Result<Option<(u64, Option<SystemTime>)>, CoreError> {
     task.wait_until_running().await?;
     let response = tokio::select! {
         _ = task.cancellation.cancelled() => return Err(CoreError::Cancelled),
@@ -1328,7 +1356,8 @@ async fn probe_range_support(
         return Ok(None);
     };
     if start == 0 && end == 0 && total > 0 {
-        Ok(Some(total))
+        let last_modified = response_last_modified(response.headers());
+        Ok(Some((total, last_modified)))
     } else {
         Ok(None)
     }
@@ -1346,6 +1375,10 @@ async fn download_ranges(
         speed_limiter,
         cookie,
         task,
+        auto_speed_up,
+        minimum_steal_size,
+        preserve_modification_time,
+        last_modified,
     } = controls;
     let part = part_path(&target);
     let checkpoint_file = checkpoint_path(&target);
@@ -1384,7 +1417,16 @@ async fn download_ranges(
         pending,
         active: HashMap::new(),
         target_chunk_size: target_chunk_size.max(256 * 1024),
-        minimum_steal_size: target_chunk_size.clamp(16 * 1024, 64 * 1024),
+        minimum_steal_size,
+        max_workers: threads.clamp(1, 64) as usize,
+        active_worker_limit: if auto_speed_up {
+            1
+        } else {
+            threads.clamp(1, 64) as usize
+        },
+        auto_speed_up,
+        finished: false,
+        last_modified,
         checkpoint_file: checkpoint_file.clone(),
         next_lease_id: 0,
         notify: Arc::new(Notify::new()),
@@ -1392,7 +1434,7 @@ async fn download_ranges(
     let worker_count = threads.clamp(1, 64) as usize;
     stream::iter(0..worker_count)
         .map(Ok::<_, CoreError>)
-        .try_for_each_concurrent(worker_count, |_| {
+        .try_for_each_concurrent(worker_count, |worker_index| {
             let client = client.clone();
             let url = url.clone();
             let part = part.clone();
@@ -1402,6 +1444,9 @@ async fn download_ranges(
             let scheduler = scheduler.clone();
             async move {
                 loop {
+                    if !wait_for_worker(&scheduler, worker_index).await {
+                        break;
+                    }
                     task.wait_until_running().await?;
                     let (claim, notify) = {
                         let mut state = scheduler.lock().await;
@@ -1410,7 +1455,8 @@ async fn download_ranges(
                     };
                     match claim {
                         RangeClaim::Done => {
-                            notify.notify_one();
+                            scheduler.lock().await.finished = true;
+                            notify.notify_waiters();
                             break;
                         }
                         RangeClaim::Wait => {
@@ -1462,7 +1508,28 @@ async fn download_ranges(
         .await
         .map_err(|error| CoreError::File(error.to_string()))?;
     let _ = tokio::fs::remove_file(checkpoint_file).await;
+    if preserve_modification_time {
+        set_file_modification_time(&target, scheduler.lock().await.last_modified)?;
+    }
     Ok(target.to_string_lossy().into_owned())
+}
+
+async fn wait_for_worker(scheduler: &Arc<Mutex<RangeScheduler>>, worker_index: usize) -> bool {
+    loop {
+        let notify = scheduler.lock().await.notify.clone();
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let state = scheduler.lock().await;
+        if state.finished {
+            return false;
+        }
+        if state.active_worker_limit > worker_index {
+            return true;
+        }
+        drop(state);
+        notified.await;
+    }
 }
 
 async fn read_checkpoint(
@@ -1599,6 +1666,7 @@ async fn download_range(
             return Ok(true);
         }
         let current_start = start + completed_bytes;
+        let request_started = Instant::now();
         let response = match tokio::select! {
             _ = task.cancellation.cancelled() => return Err(CoreError::Cancelled),
             _ = cancellation.cancelled() => return Ok(false),
@@ -1617,6 +1685,23 @@ async fn download_range(
             }
             Err(error) => return Err(CoreError::Download(error.to_string())),
         };
+        let mut increased_worker_limit = false;
+        {
+            let mut state = scheduler.lock().await;
+            if state.last_modified.is_none() {
+                state.last_modified = response_last_modified(response.headers());
+            }
+            if state.auto_speed_up
+                && request_started.elapsed() <= Duration::from_millis(500)
+                && state.active_worker_limit < state.max_workers
+            {
+                state.active_worker_limit += 1;
+                increased_worker_limit = true;
+            }
+        }
+        if increased_worker_limit {
+            scheduler.lock().await.notify.notify_waiters();
+        }
         if response.status() != StatusCode::PARTIAL_CONTENT
             || parse_content_range(response.headers()) != Some((current_start, end, total_size))
         {
@@ -1722,6 +1807,27 @@ async fn download_range(
         }
     }
     Err(CoreError::Download("Range retry limit reached".into()))
+}
+
+fn set_file_modification_time(
+    path: &Path,
+    modification_time: Option<SystemTime>,
+) -> Result<(), CoreError> {
+    let Some(modification_time) = modification_time else {
+        return Ok(());
+    };
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_times(std::fs::FileTimes::new().set_modified(modification_time)))
+        .map_err(|error| CoreError::File(error.to_string()))
+}
+
+fn response_last_modified(headers: &header::HeaderMap) -> Option<SystemTime> {
+    headers
+        .get(header::LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| httpdate::parse_http_date(value).ok())
 }
 
 #[uniffi::export]
@@ -2992,6 +3098,26 @@ mod tests {
     };
 
     #[test]
+    fn parses_and_applies_server_last_modified_time() {
+        let expected = httpdate::parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT").unwrap();
+        let mut headers = header::HeaderMap::new();
+        headers.insert(
+            header::LAST_MODIFIED,
+            header::HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(response_last_modified(&headers), Some(expected));
+
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("download.bin");
+        std::fs::write(&output, b"file").unwrap();
+        set_file_modification_time(&output, Some(expected)).unwrap();
+        assert_eq!(
+            std::fs::metadata(output).unwrap().modified().unwrap(),
+            expected
+        );
+    }
+
+    #[test]
     fn identifies_google_drive_share_link_forms() {
         let file_link = Url::parse("https://drive.google.com/file/d/file-id/view").unwrap();
         let open_link = Url::parse("https://drive.google.com/open?id=another-id").unwrap();
@@ -3454,6 +3580,11 @@ mod tests {
             active: HashMap::new(),
             target_chunk_size: 100,
             minimum_steal_size: 50,
+            max_workers: 1,
+            active_worker_limit: 1,
+            auto_speed_up: false,
+            finished: false,
+            last_modified: None,
             checkpoint_file,
             next_lease_id: 0,
             notify: Arc::new(Notify::new()),
@@ -3516,6 +3647,11 @@ mod tests {
             active: HashMap::new(),
             target_chunk_size: 1000,
             minimum_steal_size: 100,
+            max_workers: 1,
+            active_worker_limit: 1,
+            auto_speed_up: false,
+            finished: false,
+            last_modified: None,
             checkpoint_file,
             next_lease_id: 0,
             notify: Arc::new(Notify::new()),
@@ -3579,6 +3715,9 @@ mod tests {
                     cookie: None,
                     threads: 1,
                     speed_limit_kbps: 0,
+                    auto_speed_up: false,
+                    minimum_steal_size: 256 * 1024,
+                    preserve_modification_time: false,
                 },
                 Arc::new(DownloadTask::new()),
             ))
@@ -3666,6 +3805,9 @@ mod tests {
                     cookie: None,
                     threads: 4,
                     speed_limit_kbps: 0,
+                    auto_speed_up: true,
+                    minimum_steal_size: 256 * 1024,
+                    preserve_modification_time: false,
                 },
                 Arc::new(DownloadTask::new()),
             ))

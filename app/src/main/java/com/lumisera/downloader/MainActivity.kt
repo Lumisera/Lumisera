@@ -11,7 +11,10 @@ import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.PowerManager
+import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.Settings as AndroidSettings
 import android.view.View
 import android.view.ViewGroup
@@ -145,19 +148,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
-    private val notificationPermission =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         HostBlocklist.initialize(applicationContext)
         UBlockFilterUpdateScheduler.schedule(applicationContext)
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
 
         setContent {
             MaterialTheme(
@@ -300,7 +294,16 @@ private fun DownloadsScreen(modifier: Modifier = Modifier) {
         }
     }
     LaunchedEffect(context) {
+        var lastMissingTaskCheck = 0L
         while (true) {
+            if (DownloadSettingsStore.read(context).removeMissingTasks &&
+                System.currentTimeMillis() - lastMissingTaskCheck >= 5_000
+            ) {
+                withContext(Dispatchers.IO) {
+                    DownloadHistory.removeMissingCompleted(context)
+                }
+                lastMissingTaskCheck = System.currentTimeMillis()
+            }
             records = DownloadHistory.all(context)
             val speed = records.filter { it.state == "Downloading" }
                 .sumOf { record -> getDownloadProgress(record.id)?.downloadSpeedBytesPerSecond ?: 0uL }
@@ -1258,9 +1261,9 @@ private fun SettingsScreen(
 ) {
     val context = LocalContext.current
     var settings by remember { mutableStateOf(DownloadSettingsStore.read(context)) }
-    var directory by remember { mutableStateOf(settings.saveDirectory) }
     var message by remember { mutableStateOf<String?>(null) }
     var settingsSearch by remember { mutableStateOf("") }
+    var showPermissions by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var updatingFilters by remember { mutableStateOf(false) }
     var showSearchEngines by remember { mutableStateOf(false) }
@@ -1280,6 +1283,33 @@ private fun SettingsScreen(
         DownloadSettingsStore.write(context, next)
         settings = next
         message = null
+    }
+
+    val directoryPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            val documentId = try {
+                DocumentsContract.getTreeDocumentId(uri)
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+            val relativePath = documentId?.let(::downloadPathForDocumentId)
+            if (relativePath == null) {
+                message = "Choose a folder inside the device's Download folder."
+            } else {
+                update(settings.copy(saveDirectory = relativePath))
+            }
+        }
+    }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { permissionRefresh++ }
+    val initialDownloadTree = remember {
+        DocumentsContract.buildTreeDocumentUri(
+            "com.android.externalstorage.documents",
+            "primary:Download"
+        )
     }
 
     LaunchedEffect(context) {
@@ -1304,25 +1334,115 @@ private fun SettingsScreen(
         DateFormat.getDateTimeInstance().format(lastFilterUpdate)
     }
 
+    if (showPermissions) {
+        val storageGranted = remember(permissionRefresh) {
+            hasDownloadsStorageAccess(context)
+        }
+        val notificationsGranted = remember(permissionRefresh) {
+            NotificationManagerCompat.from(context).areNotificationsEnabled() &&
+                (Build.VERSION.SDK_INT < 33 ||
+                    ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) == PackageManager.PERMISSION_GRANTED)
+        }
+        val batteryUnrestricted = remember(permissionRefresh) {
+            context.getSystemService(PowerManager::class.java)
+                ?.isIgnoringBatteryOptimizations(context.packageName) == true
+        }
+        val installAppsGranted = remember(permissionRefresh) {
+            context.packageManager.canRequestPackageInstalls()
+        }
+        Column(
+            modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { showPermissions = false }) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back to settings")
+                }
+                Text("Permissions", style = MaterialTheme.typography.headlineMedium, color = Color.White)
+            }
+            SettingsSection("Access") {
+                PermissionStatusCard(
+                    "Storage access",
+                    if (storageGranted) "Granted" else "Tap to grant",
+                    if (storageGranted) "Choose download folder" else "Choose folder"
+                ) { directoryPicker.launch(initialDownloadTree) }
+                Text(
+                    "Storage uses Android's scoped Downloads access; broad all-files access is not required.",
+                    color = Color.White.copy(alpha = 0.72f),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                PermissionStatusCard(
+                    "Notifications",
+                    if (notificationsGranted) "Granted" else "Tap to grant",
+                    if (notificationsGranted) "Notification settings" else "Grant access"
+                ) {
+                    if (Build.VERSION.SDK_INT >= 33 &&
+                        ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        launchSystemSettings(
+                            Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                .putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
+                        )
+                    }
+                }
+                PermissionStatusCard(
+                    "Unrestricted battery",
+                    if (batteryUnrestricted) "Granted" else "Tap to optimize",
+                    "Battery optimization"
+                ) {
+                    launchSystemSettings(
+                        Intent(AndroidSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                            .setData(Uri.parse("package:${context.packageName}"))
+                    )
+                }
+                PermissionStatusCard(
+                    "Install apps",
+                    if (installAppsGranted) "Granted" else "Tap to grant",
+                    "Install app access"
+                ) {
+                    launchSystemSettings(
+                        Intent(AndroidSettings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                            .setData(Uri.parse("package:${context.packageName}"))
+                    )
+                }
+            }
+            message?.let { Text(it, color = Color(0xFFFFB4AB)) }
+        }
+    } else {
     Column(
         modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text("Settings", style = MaterialTheme.typography.headlineMedium, color = Color.White)
         GlassTextField(settingsSearch, { settingsSearch = it }, "Search settings...")
-        if (settingsSearch.matchesSettingsFilter("download storage save path concurrent connections speed limit")) {
-        SettingsSection("Download & Storage") {
-            Text("Save path", color = Color.White)
-            GlassTextField(directory, { directory = it }, "Download subdirectory")
-            Text(
-                "Use a path beginning with Download/, for example Download/Lumisera.",
-                color = Color.White.copy(alpha = 0.72f)
+        if (settingsSearch.matchesSettingsFilter(
+                "download storage save path location folder concurrent connections speed limit duplicate overwrite skip missing tasks auto speed up reassignment size modification time"
             )
-            GlassButton("Save path") {
-                try {
-                    update(settings.copy(saveDirectory = directory.trim().trimEnd('/') + "/"))
-                } catch (_: IllegalArgumentException) {
-                    message = "Choose a safe path such as Download/Lumisera."
+        ) {
+        SettingsSection("Download & Storage") {
+            Text("Download location", color = Color.White)
+            Text(
+                "/storage/emulated/0/${settings.saveDirectory}",
+                color = Color.White.copy(alpha = 0.78f),
+                style = MaterialTheme.typography.bodySmall
+            )
+            Text(
+                "Choose a folder inside Android's Download collection.",
+                color = Color.White.copy(alpha = 0.68f),
+                style = MaterialTheme.typography.bodySmall
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                GlassButton("Choose folder") { directoryPicker.launch(initialDownloadTree) }
+                IconButton(onClick = { update(settings.copy(saveDirectory = "Download/Lumisera")) }) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "Reset download folder")
                 }
             }
             SettingsSlider(
@@ -1346,6 +1466,46 @@ private fun SettingsScreen(
                 steps = 31,
                 valueText = if (settings.speedLimitKbps == 0) "Unlimited" else "${settings.speedLimitKbps} KB/s"
             ) { update(settings.copy(speedLimitKbps = it.toInt())) }
+            SettingsSelector(
+                "Duplicate file names",
+                settings.duplicateFilePolicy.label,
+                DuplicateFilePolicy.entries.map(DuplicateFilePolicy::label)
+            ) { selected ->
+                update(
+                    settings.copy(
+                        duplicateFilePolicy = DuplicateFilePolicy.entries.first {
+                            it.label == selected
+                        }
+                    )
+                )
+            }
+            SettingsToggle("Remove missing tasks automatically", settings.removeMissingTasks) {
+                update(settings.copy(removeMissingTasks = it))
+            }
+            SettingsToggle("Auto speed up", settings.autoSpeedUp) {
+                update(settings.copy(autoSpeedUp = it))
+            }
+            Text(
+                "Starts with one byte-range connection and adds workers when the server responds quickly, up to the connection limit.",
+                color = Color.White.copy(alpha = 0.68f),
+                style = MaterialTheme.typography.bodySmall
+            )
+            SettingsSelector(
+                "Minimum reassignment size",
+                settings.minimumReassignmentSize.label,
+                MinimumReassignmentSize.entries.map(MinimumReassignmentSize::label)
+            ) { selected ->
+                update(
+                    settings.copy(
+                        minimumReassignmentSize = MinimumReassignmentSize.entries.first {
+                            it.label == selected
+                        }
+                    )
+                )
+            }
+            SettingsToggle("Preserve file modification time", settings.preserveModificationTime) {
+                update(settings.copy(preserveModificationTime = it))
+            }
         }
         }
 
@@ -1423,51 +1583,19 @@ private fun SettingsScreen(
         }
 
         if (settingsSearch.matchesSettingsFilter("permissions diagnostics storage notifications battery")) {
-        SettingsSection("Permissions & Diagnostics") {
-            val storageReady = remember(permissionRefresh) { context.getExternalFilesDir(null) != null }
-            val notificationsReady = remember(permissionRefresh) {
-                NotificationManagerCompat.from(context).areNotificationsEnabled() &&
-                    (Build.VERSION.SDK_INT < 33 ||
-                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
-                        PackageManager.PERMISSION_GRANTED)
-            }
-            val batteryUnrestricted = remember(permissionRefresh) {
-                context.getSystemService(PowerManager::class.java)
-                    ?.isIgnoringBatteryOptimizations(context.packageName) == true
-            }
-            PermissionStatusCard(
-                "Storage Access",
-                if (storageReady) "Scoped storage ready" else "Storage unavailable",
-                "App settings"
-            ) {
-                launchSystemSettings(
-                    Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                        .setData(Uri.fromParts("package", context.packageName, null))
+            SettingsSection("Permissions") {
+                Text(
+                    "Review the access Lumisera uses for downloads and notifications.",
+                    color = Color.White.copy(alpha = 0.72f)
                 )
+                GlassButton("Manage permissions") {
+                    showPermissions = true
+                    permissionRefresh++
+                }
             }
-            PermissionStatusCard(
-                "Notifications",
-                if (notificationsReady) "Allowed" else "Permission required",
-                "Notification settings"
-            ) {
-                launchSystemSettings(
-                    Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS)
-                        .putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
-                )
-            }
-            PermissionStatusCard(
-                "Unrestricted Battery",
-                if (batteryUnrestricted) "Allowed" else "Restricted by system",
-                "Battery settings"
-            ) {
-                launchSystemSettings(
-                    Intent(AndroidSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
-                        .setData(Uri.parse("package:${context.packageName}"))
-                )
-            }
-        }
         }
         message?.let { Text(it, color = Color(0xFFFFB4AB)) }
+    }
     }
 }
 
@@ -1475,6 +1603,21 @@ private fun String.matchesSettingsFilter(searchableText: String): Boolean {
     val query = trim().lowercase()
     val words = Regex("[a-z0-9]+").findAll(query).map { it.value }.toList()
     return words.isEmpty() || words.all { it in searchableText.lowercase() }
+}
+
+private fun hasDownloadsStorageAccess(context: android.content.Context): Boolean {
+    if (Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) return false
+    return try {
+        context.contentResolver.query(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.MediaColumns._ID),
+            "0",
+            null,
+            null
+        )?.use { true } == true
+    } catch (_: SecurityException) {
+        false
+    }
 }
 
 private fun String.matchesPluginFilter(title: String, description: String = ""): Boolean {
@@ -1662,6 +1805,30 @@ private fun EngineStatusRow(title: String, status: String) {
     ) {
         Text(title, color = Color.White)
         Text(status, style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.72f))
+    }
+}
+
+@Composable
+private fun SettingsSelector(
+    title: String,
+    selected: String,
+    options: List<String>,
+    onSelected: (String) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        GlassButton("$title · $selected") { expanded = true }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(option) },
+                    onClick = {
+                        onSelected(option)
+                        expanded = false
+                    }
+                )
+            }
+        }
     }
 }
 
