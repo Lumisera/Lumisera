@@ -39,6 +39,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -49,14 +50,27 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -125,6 +139,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -138,6 +153,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.lifecycleScope
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
@@ -151,6 +167,7 @@ import com.lumisera.downloader.nativecore.listDashVariants
 import com.lumisera.downloader.nativecore.listHlsVariants
 import com.lumisera.downloader.nativecore.searchArchiveTorrents
 import com.lumisera.downloader.nativecore.searchSubtitles
+import com.lumisera.downloader.nativecore.warmUpEngine
 import com.lumisera.downloader.nativecore.TorrentSearchResult
 import com.lumisera.downloader.nativecore.SubtitleSearchResult
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
@@ -163,7 +180,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        HostBlocklist.initialize(applicationContext)
+        lifecycleScope.launch(Dispatchers.IO) {
+            HostBlocklist.initialize(applicationContext)
+            warmUpEngine()
+        }
         UBlockFilterUpdateScheduler.schedule(applicationContext)
         receiveExternalIntent(intent)
 
@@ -306,8 +326,14 @@ private fun DownloadManagerApp(
 ) {
     val context = LocalContext.current
     var selected by remember { mutableStateOf(0) }
+    var indicatorPulse by remember { mutableStateOf(false) }
     var externalMessage by remember { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(selected) {
+        indicatorPulse = true
+        kotlinx.coroutines.delay(100)
+        indicatorPulse = false
+    }
     val browserSession = remember {
         BrowserSession(DownloadSettingsStore.read(context).searchEngine.homepageUrl)
     }
@@ -336,71 +362,128 @@ private fun DownloadManagerApp(
         containerColor = Color.Transparent,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
-            NavigationBar(
-                modifier = Modifier
+            Box(
+                Modifier
+                    .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp)
-                    .glassPanel(CircleShape),
-                containerColor = Color.Transparent,
-                contentColor = InkPrimary,
-                tonalElevation = 0.dp
-            ) {
-                listOf("Downloads", "Browser", "Search", "Settings").forEachIndexed { index, label ->
-                    NavigationBarItem(
-                        selected = selected == index,
-                        onClick = { selected = index },
-                        icon = {
-                            BadgedBox(
-                                badge = {
-                                    if (index == 0 && activeDownloadCount > 0) {
-                                        Badge(
-                                            containerColor = AccentBright,
-                                            contentColor = InkPrimary
-                                        ) { Text(activeDownloadCount.toString()) }
-                                    }
-                                }
-                            ) {
-                                Icon(
-                                    when (index) {
-                                        0 -> Icons.Rounded.Download
-                                        1 -> Icons.Rounded.Language
-                                        2 -> Icons.Rounded.Search
-                                        else -> Icons.Rounded.Settings
-                                    },
-                                    contentDescription = label
-                                )
-                            }
-                        },
-                        label = { Text(label) },
-                        colors = androidx.compose.material3.NavigationBarItemDefaults.colors(
-                            selectedIconColor = Accent,
-                            selectedTextColor = Accent,
-                            unselectedIconColor = InkSecondary.copy(alpha = 0.72f),
-                            unselectedTextColor = InkSecondary.copy(alpha = 0.72f),
-                            indicatorColor = AccentBright.copy(alpha = 0.18f)
-                        )
+                    .height(80.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.92f))
+                    .border(
+                        androidx.compose.foundation.BorderStroke(
+                            1.2.dp,
+                            Color(0xFF94A3B8).copy(alpha = 0.45f)
+                        ),
+                        CircleShape
                     )
+            ) {
+                BoxWithConstraints(Modifier.matchParentSize()) {
+                    val itemWidth = maxWidth / 4
+                    val indicatorOffset by animateDpAsState(
+                        targetValue = itemWidth * selected + 4.dp,
+                        animationSpec = spring(dampingRatio = 0.72f, stiffness = 360f),
+                        label = "navigationIndicatorOffset"
+                    )
+                    val indicatorScale by animateFloatAsState(
+                        targetValue = if (indicatorPulse) 1.06f else 1f,
+                        animationSpec = spring(dampingRatio = 0.72f, stiffness = 360f),
+                        label = "navigationIndicatorScale"
+                    )
+                    Box(
+                        Modifier
+                            .offset(x = indicatorOffset, y = 12.dp)
+                            .width(itemWidth - 8.dp)
+                            .height(32.dp)
+                            .graphicsLayer {
+                                scaleX = indicatorScale
+                                scaleY = indicatorScale
+                            }
+                            .background(AccentBright.copy(alpha = 0.18f), CircleShape)
+                    )
+                }
+                NavigationBar(
+                    modifier = Modifier.fillMaxSize(),
+                    containerColor = Color.Transparent,
+                    contentColor = InkPrimary,
+                    tonalElevation = 0.dp
+                ) {
+                    listOf("Downloads", "Browser", "Search", "Settings").forEachIndexed { index, label ->
+                        NavigationBarItem(
+                            modifier = Modifier.liquidPress(),
+                            selected = selected == index,
+                            onClick = { selected = index },
+                            icon = {
+                                BadgedBox(
+                                    badge = {
+                                        if (index == 0 && activeDownloadCount > 0) {
+                                            Badge(
+                                                containerColor = AccentBright,
+                                                contentColor = InkPrimary
+                                            ) { Text(activeDownloadCount.toString()) }
+                                        }
+                                    }
+                                ) {
+                                    Icon(
+                                        when (index) {
+                                            0 -> Icons.Rounded.Download
+                                            1 -> Icons.Rounded.Language
+                                            2 -> Icons.Rounded.Search
+                                            else -> Icons.Rounded.Settings
+                                        },
+                                        contentDescription = label
+                                    )
+                                }
+                            },
+                            label = { Text(label) },
+                            colors = androidx.compose.material3.NavigationBarItemDefaults.colors(
+                                selectedIconColor = Accent,
+                                selectedTextColor = Accent,
+                                unselectedIconColor = InkSecondary.copy(alpha = 0.72f),
+                                unselectedTextColor = InkSecondary.copy(alpha = 0.72f),
+                                indicatorColor = Color.Transparent
+                            )
+                        )
+                    }
                 }
             }
         }
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
-            when (selected) {
-                0 -> DownloadsScreen(
-                    incomingDownload,
-                    onIncomingHandled,
-                    onOpenBrowser = { selected = 1 }
-                )
-                1 -> BrowserScreen(browserSession)
-                2 -> SearchScreen()
-                else -> SettingsScreen(
-                    onSearchEngineChanged = browserSession::updateHomepage,
-                    onClearBrowserData = {
-                        browserSession.tabs.forEach { it.webView?.clearCache(true) }
-                        CookieManager.getInstance().removeAllCookies(null)
-                        WebStorage.getInstance().deleteAllData()
-                        BrowserHistory.clear(context)
-                    }
-                )
+            AnimatedContent(
+                targetState = selected,
+                transitionSpec = {
+                    (
+                        slideInHorizontally(
+                            animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f),
+                            initialOffsetX = { it / 8 }
+                        ) + fadeIn(animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f))
+                    ) togetherWith (
+                        slideOutHorizontally(
+                            animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f),
+                            targetOffsetX = { -it / 8 }
+                        ) + fadeOut(animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f))
+                    )
+                },
+                label = "mainTabTransition"
+            ) { tab ->
+                when (tab) {
+                    0 -> DownloadsScreen(
+                        incomingDownload,
+                        onIncomingHandled,
+                        onOpenBrowser = { selected = 1 }
+                    )
+                    1 -> BrowserScreen(browserSession)
+                    2 -> SearchScreen()
+                    else -> SettingsScreen(
+                        onSearchEngineChanged = browserSession::updateHomepage,
+                        onClearBrowserData = {
+                            browserSession.tabs.forEach { it.webView?.clearCache(true) }
+                            CookieManager.getInstance().removeAllCookies(null)
+                            WebStorage.getInstance().deleteAllData()
+                            BrowserHistory.clear(context)
+                        }
+                    )
+                }
             }
         }
     }
@@ -505,7 +588,7 @@ private fun DownloadsScreen(
                 )
                 val completedCount = records.count { it.state == "Completed" }
                 if (completedCount > 0) {
-                    TextButton(onClick = {
+                    TextButton(modifier = Modifier.liquidPress(), onClick = {
                         records.filter { it.state == "Completed" }
                             .forEach { DownloadHistory.remove(context, it.id) }
                         records = DownloadHistory.all(context)
@@ -526,6 +609,7 @@ private fun DownloadsScreen(
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(categories) { item ->
                     FilterChip(
+                        modifier = Modifier.liquidPress(),
                         selected = category == item,
                         onClick = { category = item },
                         label = { Text(item) },
@@ -623,7 +707,10 @@ private fun DownloadsScreen(
                 requestHeaders = null
                 showAddDialog = true
             },
-            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 16.dp),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 16.dp, bottom = 16.dp)
+                .liquidPress(),
             containerColor = Accent,
             contentColor = InkPrimary
         ) {
@@ -631,7 +718,7 @@ private fun DownloadsScreen(
         }
     }
 
-    if (showAddDialog) {
+    FluidVisibility(showAddDialog, "addDownloadDialog") {
         AlertDialog(
             onDismissRequest = {
                 showAddDialog = false
@@ -639,7 +726,7 @@ private fun DownloadsScreen(
                 requestHeaders = null
             },
             modifier = Modifier.animateContentSize(
-                animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f)
+                animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f)
             ),
             title = { Text(if (pendingTorrentUri != null) "Add torrent" else "Add download") },
             text = {
@@ -690,7 +777,7 @@ private fun DownloadsScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
+                TextButton(modifier = Modifier.liquidPress(), onClick = {
                     try {
                         val torrentUri = pendingTorrentUri
                         val headers = requestHeaders
@@ -733,7 +820,7 @@ private fun DownloadsScreen(
                 }) { Text("Download", color = Accent) }
             },
             dismissButton = {
-                TextButton(onClick = {
+                TextButton(modifier = Modifier.liquidPress(), onClick = {
                     showAddDialog = false
                     pendingTorrentUri = null
                     requestHeaders = null
@@ -946,7 +1033,10 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                     cursorColor = AccentBright
                 )
             )
-            IconButton(onClick = { navigate(activeTab.address) }) {
+            IconButton(
+                modifier = Modifier.liquidPress(),
+                onClick = { navigate(activeTab.address) }
+            ) {
                 Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Go", tint = InkPrimary)
             }
         }
@@ -1050,7 +1140,10 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                             ) { Text(activeTab.detectedMedia.size.toString()) }
                         }
                     ) {
-                        IconButton(onClick = { showMediaSheet = true }) {
+                        IconButton(
+                            modifier = Modifier.liquidPress(),
+                            onClick = { showMediaSheet = true }
+                        ) {
                             Icon(Icons.Rounded.Download, "Media Grabber", tint = Accent)
                         }
                     }
@@ -1066,7 +1159,10 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                         }
                     }
                 ) {
-                    IconButton(onClick = { showShieldDialog = true }) {
+                    IconButton(
+                        modifier = Modifier.liquidPress(),
+                        onClick = { showShieldDialog = true }
+                    ) {
                         Icon(
                             Icons.Rounded.Security,
                             contentDescription = "uBlock Shield",
@@ -1087,10 +1183,13 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                     label = "Find in page",
                     modifier = Modifier.weight(1f)
                 )
-                IconButton(onClick = { activeTab.webView?.findNext(true) }) {
+                IconButton(
+                    modifier = Modifier.liquidPress(),
+                    onClick = { activeTab.webView?.findNext(true) }
+                ) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Next match", tint = InkPrimary)
                 }
-                IconButton(onClick = {
+                IconButton(modifier = Modifier.liquidPress(), onClick = {
                     activeTab.webView?.clearMatches()
                     showFind = false
                 }) {
@@ -1301,27 +1400,33 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
         }
     }
 
-    if (showTabSheet) {
+    FluidVisibility(showTabSheet, "browserTabsSheet") {
         ModalBottomSheet(onDismissRequest = { showTabSheet = false }) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Browser tabs", style = MaterialTheme.typography.titleLarge)
                 tabs.forEach { tab ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(
+                            modifier = Modifier.weight(1f).liquidPress(),
                             onClick = {
                                 selectedTabId = tab.id
                                 showTabSheet = false
                             },
-                            modifier = Modifier.weight(1f)
                         ) {
                             Text(tab.title.ifBlank { tab.address }, maxLines = 1)
                         }
-                        IconButton(onClick = { closeTab(tab) }) {
+                        IconButton(
+                            modifier = Modifier.liquidPress(),
+                            onClick = { closeTab(tab) }
+                        ) {
                             Icon(Icons.Rounded.Close, "Close tab")
                         }
                     }
                 }
-                Button(onClick = { newTab() }, modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = { newTab() },
+                    modifier = Modifier.fillMaxWidth().liquidPress()
+                ) {
                     Icon(Icons.Rounded.Add, null)
                     Text("New tab")
                 }
@@ -1329,7 +1434,7 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
         }
     }
 
-    if (showBookmarks) {
+    FluidVisibility(showBookmarks, "bookmarksDialog") {
         val bookmarks = BrowserBookmarks.read(context)
         AlertDialog(
             onDismissRequest = { showBookmarks = false },
@@ -1343,7 +1448,7 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                                 activeTab.webView?.loadUrl(bookmark.url)
                                 showBookmarks = false
                             },
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth().liquidPress()
                         ) {
                             Column(Modifier.fillMaxWidth()) {
                                 Text(bookmark.title)
@@ -1354,12 +1459,14 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showBookmarks = false }) { Text("Done") }
+                TextButton(modifier = Modifier.liquidPress(), onClick = { showBookmarks = false }) {
+                    Text("Done")
+                }
             }
         )
     }
 
-    if (showHistory) {
+    FluidVisibility(showHistory, "historyDialog") {
         val history = BrowserHistory.read(context)
         AlertDialog(
             onDismissRequest = { showHistory = false },
@@ -1373,7 +1480,7 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                                 activeTab.webView?.loadUrl(entry.url)
                                 showHistory = false
                             },
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth().liquidPress()
                         ) {
                             Column(Modifier.fillMaxWidth()) {
                                 Text(entry.title, maxLines = 1)
@@ -1384,7 +1491,7 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
+                TextButton(modifier = Modifier.liquidPress(), onClick = {
                     BrowserHistory.clear(context)
                     showHistory = false
                 }) { Text("Clear history") }
@@ -1392,7 +1499,7 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
         )
     }
 
-    if (showMediaSheet) {
+    FluidVisibility(showMediaSheet, "mediaSheet") {
         ModalBottomSheet(
             onDismissRequest = { showMediaSheet = false },
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
@@ -1402,7 +1509,7 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
             Column(
                 Modifier.fillMaxWidth()
                     .animateContentSize(
-                        animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f)
+                        animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f)
                     )
                     .verticalScroll(rememberScrollState())
                     .padding(16.dp),
@@ -1410,7 +1517,7 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Media Grabber", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                    TextButton(onClick = {
+                    TextButton(modifier = Modifier.liquidPress(), onClick = {
                         activeTab.detectedMedia.clear()
                         mediaQualities = emptyMap()
                     }) { Text("Clear list", color = Accent) }
@@ -1512,11 +1619,11 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
         }
     }
 
-    if (showShieldDialog) {
+    FluidVisibility(showShieldDialog, "shieldDialog") {
         AlertDialog(
             onDismissRequest = { showShieldDialog = false },
             modifier = Modifier.animateContentSize(
-                animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f)
+                animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f)
             ),
             shape = RoundedCornerShape(24.dp),
             containerColor = Color.White.copy(alpha = 0.96f),
@@ -1556,7 +1663,10 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showShieldDialog = false }) { Text("Done", color = Accent) }
+                TextButton(
+                    modifier = Modifier.liquidPress(),
+                    onClick = { showShieldDialog = false }
+                ) { Text("Done", color = Accent) }
             }
         )
     }
@@ -1862,7 +1972,7 @@ private fun BrowserAction(
     enabled: Boolean = true,
     onClick: () -> Unit
 ) {
-    IconButton(onClick = onClick, enabled = enabled) {
+    IconButton(modifier = Modifier.liquidPress(), onClick = onClick, enabled = enabled) {
         Icon(
             icon,
             contentDescription = description,
@@ -1976,7 +2086,10 @@ private fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { showPermissions = false }) {
+                IconButton(
+                    modifier = Modifier.liquidPress(),
+                    onClick = { showPermissions = false }
+                ) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back to settings")
                 }
                 Text("Permissions", style = MaterialTheme.typography.headlineMedium, color = InkPrimary)
@@ -2120,7 +2233,10 @@ private fun SettingsScreen(
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 GlassButton("Choose folder") { directoryPicker.launch(initialDownloadTree) }
-                IconButton(onClick = { update(settings.copy(saveDirectory = "Download/Lumisera")) }) {
+                IconButton(
+                    modifier = Modifier.liquidPress(),
+                    onClick = { update(settings.copy(saveDirectory = "Download/Lumisera")) }
+                ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Reset download folder")
                 }
             }
@@ -2440,7 +2556,7 @@ private fun SettingsSection(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(
-            Modifier.fillMaxWidth().clickable { expanded = !expanded },
+            Modifier.fillMaxWidth().liquidPress().clickable { expanded = !expanded },
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(icon, contentDescription = null, tint = Accent, modifier = Modifier.size(20.dp))
@@ -2714,6 +2830,7 @@ internal fun preferredResolutionRank(label: String, preferred: PreferredResoluti
 private fun GlassButton(label: String, onClick: () -> Unit) {
     Button(
         onClick = onClick,
+        modifier = Modifier.liquidPress(),
         shape = RoundedCornerShape(50),
         colors = ButtonDefaults.buttonColors(
             containerColor = Accent.copy(alpha = 0.22f),
@@ -2727,5 +2844,32 @@ private fun GlassButton(label: String, onClick: () -> Unit) {
         )
     ) {
         Text(label)
+    }
+}
+
+@Composable
+private fun FluidVisibility(
+    visible: Boolean,
+    label: String,
+    content: @Composable () -> Unit
+) {
+    AnimatedContent(
+        targetState = visible,
+        transitionSpec = {
+            (
+                slideInVertically(
+                    animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f),
+                    initialOffsetY = { it / 16 }
+                ) + fadeIn(animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f))
+            ) togetherWith (
+                slideOutVertically(
+                    animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f),
+                    targetOffsetY = { -it / 16 }
+                ) + fadeOut(animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f))
+            )
+        },
+        label = label
+    ) { isVisible ->
+        if (isVisible) content()
     }
 }

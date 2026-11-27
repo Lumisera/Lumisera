@@ -507,6 +507,11 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, CoreError> {
         .map_err(|error| CoreError::Download(error.clone()))
 }
 
+#[uniffi::export]
+pub fn warm_up_engine() -> Result<(), CoreError> {
+    runtime().map(|_| ())
+}
+
 fn client(user_agent: Option<&str>, referer: Option<&str>) -> Result<Client, CoreError> {
     let mut headers = standard_headers();
     if let Some(referer) = referer.filter(|value| !value.trim().is_empty()) {
