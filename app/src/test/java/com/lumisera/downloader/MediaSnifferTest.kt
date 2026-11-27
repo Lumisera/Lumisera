@@ -37,6 +37,18 @@ class MediaSnifferTest {
     }
 
     @Test
+    fun searchEnginesExposeTheirHomepageAndSearchUrls() {
+        assertEquals("https://duckduckgo.com/", SearchEngine.DUCKDUCKGO.homepageUrl)
+        assertEquals("https://www.bing.com/", SearchEngine.BING.homepageUrl)
+        assertEquals("https://search.brave.com/", SearchEngine.BRAVE.homepageUrl)
+        assertEquals("https://www.google.com/", SearchEngine.GOOGLE.homepageUrl)
+        assertEquals(
+            "https://search.brave.com/search?q=hello+world",
+            normalizeBrowserInput("hello world", SearchEngine.BRAVE)
+        )
+    }
+
+    @Test
     fun blocklistMatchesExactAndParentDomains() {
         val hosts = setOf("ads.example", "tracker.test")
         assertTrue(HostBlocklist.matches("ads.example", hosts))

@@ -13,10 +13,11 @@ data class DownloadSettings(
     val searchEngine: SearchEngine = SearchEngine.GOOGLE
 )
 
-enum class SearchEngine(val label: String, val urlPrefix: String) {
-    GOOGLE("Google", "https://www.google.com/search?q="),
-    DUCKDUCKGO("DuckDuckGo", "https://duckduckgo.com/?q="),
-    BING("Bing", "https://www.bing.com/search?q=")
+enum class SearchEngine(val label: String, val homepageUrl: String, val urlPrefix: String) {
+    DUCKDUCKGO("DuckDuckGo", "https://duckduckgo.com/", "https://duckduckgo.com/?q="),
+    BING("Bing", "https://www.bing.com/", "https://www.bing.com/search?q="),
+    BRAVE("Brave", "https://search.brave.com/", "https://search.brave.com/search?q="),
+    GOOGLE("Google", "https://www.google.com/", "https://www.google.com/search?q=")
 }
 
 object DownloadSettingsStore {

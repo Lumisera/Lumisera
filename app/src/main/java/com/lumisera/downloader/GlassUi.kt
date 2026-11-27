@@ -15,20 +15,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
 fun Modifier.glassPanel(
-    shape: RoundedCornerShape = RoundedCornerShape(24.dp),
-    alpha: Float = 0.12f
+    shape: RoundedCornerShape = RoundedCornerShape(20.dp),
+    alpha: Float = 0.72f
 ): Modifier = this
     .clip(shape)
-    .background(
-        Brush.verticalGradient(
-            listOf(Color.White.copy(alpha = alpha + 0.04f), Color.White.copy(alpha = alpha - 0.04f))
-        )
-    )
+    .background(Color(0xFF141722).copy(alpha = alpha))
     .border(
         BorderStroke(
             1.dp,
             Brush.verticalGradient(
-                listOf(Color.White.copy(alpha = 0.35f), Color.White.copy(alpha = 0.08f))
+                listOf(Color.White.copy(alpha = 0.22f), Color.White.copy(alpha = 0.05f))
             )
         ),
         shape
@@ -51,13 +47,13 @@ fun GlassTextField(
         colors = OutlinedTextFieldDefaults.colors(
             focusedTextColor = Color.White,
             unfocusedTextColor = Color.White,
-            focusedLabelColor = Color.White,
+            focusedLabelColor = Color(0xFFA5B4FC),
             unfocusedLabelColor = Color.White.copy(alpha = 0.72f),
-            focusedBorderColor = Color.White.copy(alpha = 0.72f),
+            focusedBorderColor = Color(0xFF8B9EFF),
             unfocusedBorderColor = Color.White.copy(alpha = 0.30f),
-            focusedContainerColor = Color.White.copy(alpha = 0.12f),
-            unfocusedContainerColor = Color.White.copy(alpha = 0.07f),
-            cursorColor = Color.White
+            focusedContainerColor = Color(0xFF141722).copy(alpha = 0.72f),
+            unfocusedContainerColor = Color(0xFF141722).copy(alpha = 0.62f),
+            cursorColor = Color(0xFFA5B4FC)
         )
     )
 }
