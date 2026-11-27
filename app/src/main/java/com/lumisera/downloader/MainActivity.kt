@@ -31,6 +31,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.WebStorage
+import android.webkit.URLUtil
 import android.widget.Toast
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
@@ -152,6 +153,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -1113,6 +1115,7 @@ private fun BrowserScreen(
     var showMediaSheet by remember { mutableStateOf(false) }
     var showFind by remember { mutableStateOf(false) }
     var showShieldDialog by remember { mutableStateOf(false) }
+    var addressBarFocused by remember { mutableStateOf(false) }
     var findText by remember { mutableStateOf("") }
     var adBlockEnabled by remember {
         mutableStateOf(DownloadSettingsStore.read(context).adBlockEnabled)
@@ -1123,6 +1126,14 @@ private fun BrowserScreen(
     var loadingQualityUrl by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val activeTab = tabs.firstOrNull { it.id == selectedTabId } ?: tabs.first()
+
+    fun updateTabLocation(tab: BrowserTab, url: String?, title: String? = null) {
+        url?.takeIf(String::isNotBlank)?.let {
+            tab.url = it
+            if (selectedTabId == tab.id && !addressBarFocused) tab.address = it
+        }
+        title?.takeIf(String::isNotBlank)?.let { tab.title = it }
+    }
 
     fun newTab() {
         val tab = BrowserTab(nextTabId, session.homepageUrl)
@@ -1144,6 +1155,7 @@ private fun BrowserScreen(
             Toast.makeText(context, "Enter a valid website or search query", Toast.LENGTH_LONG).show()
             return
         }
+        activeTab.url = target
         activeTab.address = target
         activeTab.detectedMedia.clear()
         activeTab.blockedCount = 0
@@ -1237,7 +1249,10 @@ private fun BrowserScreen(
             OutlinedTextField(
                 value = activeTab.address,
                 onValueChange = { activeTab.address = it },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).onFocusChanged { state ->
+                    addressBarFocused = state.isFocused
+                    if (!state.isFocused) activeTab.address = activeTab.url
+                },
                 label = { Text("Search or enter address") },
                 singleLine = true,
                 shape = RoundedCornerShape(20.dp),
@@ -1285,6 +1300,7 @@ private fun BrowserScreen(
             }
             item {
                 BrowserAction(Icons.Rounded.Home, "Home") {
+                    activeTab.url = session.homepageUrl
                     activeTab.address = session.homepageUrl
                     activeTab.webView?.loadUrl(session.homepageUrl)
                 }
@@ -1454,7 +1470,7 @@ private fun BrowserScreen(
                                                 tab.addMedia(
                                                     target,
                                                     tab.webView?.settings?.userAgentString ?: tab.defaultUserAgent,
-                                                    tab.webView?.url ?: tab.address,
+                                                    tab.webView?.url ?: tab.url,
                                                     mimeType
                                                 )
                                             }
@@ -1468,13 +1484,24 @@ private fun BrowserScreen(
                                 ),
                                 "LumiseraGrabber"
                             )
+                            addJavascriptInterface(
+                                LumiseraBlobBridge(
+                                    context = context,
+                                    onError = { message ->
+                                        (context as? ComponentActivity)?.runOnUiThread {
+                                            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                ),
+                                "LumiseraBlobBridge"
+                            )
                             webChromeClient = object : WebChromeClient() {
                                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                     tab.progress = newProgress
                                 }
 
                                 override fun onReceivedTitle(view: WebView?, title: String?) {
-                                    if (!title.isNullOrBlank()) tab.title = title
+                                    updateTabLocation(tab, view?.url, title)
                                 }
 
                                 override fun onCreateWindow(
@@ -1513,7 +1540,7 @@ private fun BrowserScreen(
                                             tab.addMedia(
                                                 target,
                                                 request.requestHeaders["User-Agent"] ?: tab.defaultUserAgent,
-                                                request.requestHeaders["Referer"] ?: tab.address
+                                                request.requestHeaders["Referer"] ?: tab.url
                                             )
                                         }
                                     }
@@ -1525,13 +1552,13 @@ private fun BrowserScreen(
                                     tab.loadError = null
                                     tab.detectedMedia.clear()
                                     tab.blockedCount = 0
-                                    if (!url.isNullOrBlank()) tab.address = url
+                                    updateTabLocation(tab, url)
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     tab.progress = 100
-                                    if (!url.isNullOrBlank()) tab.address = url
-                                    view?.let { BrowserHistory.add(context, tab.title, it.url.orEmpty()) }
+                                    updateTabLocation(tab, url ?: view?.url, view?.title)
+                                    view?.let { BrowserHistory.add(context, tab.title, tab.url) }
                                     tab.swipeRefresh?.isRefreshing = false
                                     view?.evaluateJavascript(MEDIA_SNIFFER_SCRIPT, null)
                                     if (DownloadSettingsStore.read(context).adBlockEnabled) {
@@ -1539,6 +1566,14 @@ private fun BrowserScreen(
                                     } else {
                                         view?.evaluateJavascript(REMOVE_COSMETIC_AD_BLOCK_SCRIPT, null)
                                     }
+                                }
+
+                                override fun doUpdateVisitedHistory(
+                                    view: WebView?,
+                                    url: String?,
+                                    isReload: Boolean
+                                ) {
+                                    updateTabLocation(tab, url ?: view?.url, view?.title)
                                 }
 
                                 override fun onReceivedError(
@@ -1553,16 +1588,70 @@ private fun BrowserScreen(
                                 }
                             }
                             setDownloadListener(
-                                DownloadListener { target, userAgent, _, mimeType, _ ->
-                                    if (MediaSniffer.isMedia(target, mimeType)) {
-                                        tab.addMedia(
-                                            target,
-                                            userAgent ?: tab.defaultUserAgent,
-                                            tab.webView?.url ?: tab.address,
-                                            mimeType
-                                        )
-                                    } else {
-                                        Toast.makeText(context, "Unsupported download type", Toast.LENGTH_LONG).show()
+                                DownloadListener { target, userAgent, contentDisposition, mimeType, _ ->
+                                    val fileName = URLUtil.guessFileName(target, contentDisposition, mimeType)
+                                    val pageUrl = tab.webView?.url ?: tab.url
+                                    val pageCookie = pageUrl
+                                        .takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+                                        ?.let(CookieManager.getInstance()::getCookie)
+                                    when {
+                                        target.startsWith("blob:", ignoreCase = true) -> {
+                                            val script = """
+                                                (function() {
+                                                  const source = ${org.json.JSONObject.quote(target)};
+                                                  fetch(source).then(function(response) {
+                                                    if (!response.ok) throw new Error('Unable to read downloaded file');
+                                                    return response.blob();
+                                                  }).then(function(blob) {
+                                                    const reader = new FileReader();
+                                                    reader.onload = function() {
+                                                      window.LumiseraBlobBridge.save(
+                                                        reader.result,
+                                                        ${org.json.JSONObject.quote(fileName)},
+                                                        ${org.json.JSONObject.quote(mimeType.orEmpty())},
+                                                        ${org.json.JSONObject.quote(target)}
+                                                      );
+                                                    };
+                                                    reader.onerror = function() {
+                                                      window.LumiseraBlobBridge.failed('Unable to read downloaded file');
+                                                    };
+                                                    reader.readAsDataURL(blob);
+                                                  }).catch(function(error) {
+                                                    window.LumiseraBlobBridge.failed(String(error));
+                                                  });
+                                                })();
+                                            """.trimIndent()
+                                            tab.webView?.evaluateJavascript(script, null)
+                                        }
+                                        target.startsWith("data:", ignoreCase = true) -> {
+                                            DownloadService.enqueueDataUrl(
+                                                context,
+                                                target,
+                                                fileName,
+                                                mimeType,
+                                                onError = { message ->
+                                                    (context as? ComponentActivity)?.runOnUiThread {
+                                                        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                                                    }
+                                                }
+                                            )
+                                        }
+                                        target.startsWith("http://", true) ||
+                                            target.startsWith("https://", true) ||
+                                            target.startsWith("magnet:", true) -> {
+                                            onDownloadRequested(
+                                                ExternalDownloadRequest(
+                                                    url = target,
+                                                    userAgent = userAgent
+                                                        ?: tab.webView?.settings?.userAgentString
+                                                        ?: tab.defaultUserAgent,
+                                                    referer = pageUrl,
+                                                    cookie = pageCookie,
+                                                    title = fileName,
+                                                    requestId = System.nanoTime()
+                                                )
+                                            )
+                                        }
                                     }
                                 }
                             )
@@ -1581,7 +1670,7 @@ private fun BrowserScreen(
                             )
                         }
                         tab.swipeRefresh = refresh
-                        if (tab.address == "https://") webView.loadUrl(session.homepageUrl) else webView.loadUrl(tab.address)
+                        if (tab.url == "https://") webView.loadUrl(session.homepageUrl) else webView.loadUrl(tab.url)
                         refresh
                     },
                     update = { view ->
@@ -1633,7 +1722,10 @@ private fun BrowserScreen(
                                 showTabSheet = false
                             },
                         ) {
-                            Text(tab.title.ifBlank { tab.address }, maxLines = 1)
+                            Column(Modifier.fillMaxWidth()) {
+                                Text(tab.title.ifBlank { tab.url }, maxLines = 1)
+                                Text(tab.url, maxLines = 1, color = InkSecondary)
+                            }
                         }
                         IconButton(
                             modifier = Modifier.liquidPress(),
@@ -1664,6 +1756,7 @@ private fun BrowserScreen(
                     items(bookmarks, key = Bookmark::url) { bookmark ->
                         TextButton(
                             onClick = {
+                                activeTab.url = bookmark.url
                                 activeTab.address = bookmark.url
                                 activeTab.webView?.loadUrl(bookmark.url)
                                 showBookmarks = false
@@ -1696,6 +1789,7 @@ private fun BrowserScreen(
                     items(history, key = Bookmark::url) { entry ->
                         TextButton(
                             onClick = {
+                                activeTab.url = entry.url
                                 activeTab.address = entry.url
                                 activeTab.webView?.loadUrl(entry.url)
                                 showHistory = false
@@ -2000,6 +2094,28 @@ private class LumiseraGrabberBridge(
     }
 }
 
+private class LumiseraBlobBridge(
+    private val context: Context,
+    private val onError: (String) -> Unit
+) {
+    @JavascriptInterface
+    fun save(dataUrl: String, fileName: String, mimeType: String, sourceUrl: String) {
+        DownloadService.enqueueDataUrl(
+            context,
+            dataUrl,
+            fileName,
+            mimeType,
+            sourceUrl,
+            onError
+        )
+    }
+
+    @JavascriptInterface
+    fun failed(message: String) {
+        onError(message.ifBlank { "Unable to save downloaded file" })
+    }
+}
+
 private class BrowserSession(homepage: String) {
     var homepageUrl by mutableStateOf(homepage)
     val tabs = mutableStateListOf(BrowserTab(1L, homepage))
@@ -2009,8 +2125,9 @@ private class BrowserSession(homepage: String) {
     fun updateHomepage(homepage: String) {
         val previous = homepageUrl
         homepageUrl = homepage
-        tabs.filter { it.address == previous }.forEach { tab ->
+        tabs.filter { it.url == previous }.forEach { tab ->
             tab.address = homepage
+            tab.url = homepage
             tab.webView?.loadUrl(homepage)
         }
     }
@@ -2022,6 +2139,7 @@ private class BrowserTab(val id: Long, homepage: String) {
     var defaultUserAgent: String? = null
     var title by mutableStateOf("New tab")
     var address by mutableStateOf(homepage)
+    var url by mutableStateOf(homepage)
     var progress by mutableIntStateOf(100)
     var desktopMode by mutableStateOf(false)
     var forceDark by mutableStateOf(false)

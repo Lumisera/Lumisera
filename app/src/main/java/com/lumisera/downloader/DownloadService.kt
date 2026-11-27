@@ -18,6 +18,7 @@ import android.os.Environment
 import android.os.IBinder
 import android.os.PowerManager
 import android.provider.MediaStore
+import android.util.Base64
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -31,7 +32,10 @@ import com.lumisera.downloader.nativecore.resumeDownload
 import com.lumisera.downloader.nativecore.resolveDownloadUrl
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -128,7 +132,8 @@ class DownloadService : Service() {
         }
         val downloadIntent = intent ?: return START_NOT_STICKY
         val url = downloadIntent.getStringExtra(EXTRA_URL)
-        if (url.isNullOrBlank()) {
+        val localFile = downloadIntent.getStringExtra(EXTRA_LOCAL_FILE)?.let(::File)
+        if (url.isNullOrBlank() || (localFile != null && !localFile.isFile)) {
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -143,6 +148,7 @@ class DownloadService : Service() {
             acquireLocks()
         }
         val title = downloadIntent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "Download" }
+        val mimeType = downloadIntent.getStringExtra(EXTRA_MIME_TYPE)
         val userAgent = downloadIntent.getStringExtra(EXTRA_USER_AGENT)
         val referer = downloadIntent.getStringExtra(EXTRA_REFERER)
         val cookie = downloadIntent.getStringExtra(EXTRA_COOKIE)
@@ -153,6 +159,11 @@ class DownloadService : Service() {
         val initialQueueGate = if (downloadIntent.getBooleanExtra(EXTRA_START_PAUSED, false)) {
             CompletableDeferred<Unit>().also { pausedQueueGates[id] = it }
         } else null
+        val historyUrl = if (url.startsWith("data:", ignoreCase = true)) {
+            "data:${mimeType ?: "application/octet-stream"}"
+        } else {
+            url
+        }
         val job = serviceScope.launch(start = CoroutineStart.LAZY) {
             var acquiredSlot = false
             try {
@@ -163,7 +174,7 @@ class DownloadService : Service() {
                 DownloadHistory.put(
                     this@DownloadService,
                     DownloadRecord(
-                        id, title, url, if (initialQueueGate == null) "Queued" else "Paused",
+                        id, title, historyUrl, if (initialQueueGate == null) "Queued" else "Paused",
                         null, System.currentTimeMillis(), null
                     )
                 )
@@ -174,27 +185,31 @@ class DownloadService : Service() {
                 if (wifiOnly) awaitWifi()
                 DownloadHistory.put(
                     this@DownloadService,
-                    DownloadRecord(id, title, url, "Downloading", null, System.currentTimeMillis(), null)
+                    DownloadRecord(id, title, historyUrl, "Downloading", null, System.currentTimeMillis(), null)
                 )
-                val resultUri = fetchAndPublish(
-                    id,
-                    url,
-                    torrentFile,
-                    title,
-                    userAgent,
-                    referer,
-                    cookie,
-                    threads,
-                    dashRepresentationId,
-                    settings,
-                    categoryId
-                )
+                val resultUri = if (localFile != null) {
+                    publishLocalFile(localFile, title, mimeType, settings, categoryId)
+                } else {
+                    fetchAndPublish(
+                        id,
+                        url,
+                        torrentFile,
+                        title,
+                        userAgent,
+                        referer,
+                        cookie,
+                        threads,
+                        dashRepresentationId,
+                        settings,
+                        categoryId
+                    )
+                }
                 DownloadHistory.put(
                     this@DownloadService,
                     DownloadRecord(
                         id,
                         title,
-                        url,
+                        historyUrl,
                         if (resultUri == null) "Skipped" else "Completed",
                         resultUri?.toString(),
                         System.currentTimeMillis(),
@@ -213,12 +228,13 @@ class DownloadService : Service() {
                 if (DownloadHistory.all(this@DownloadService).firstOrNull { it.id == id }?.state != "Cancelled") {
                     DownloadHistory.put(
                         this@DownloadService,
-                        DownloadRecord(id, title, url, "Failed", null, System.currentTimeMillis(), error.message ?: "Download failed")
+                        DownloadRecord(id, title, historyUrl, "Failed", null, System.currentTimeMillis(), error.message ?: "Download failed")
                     )
                     getSystemService(NotificationManager::class.java)
                         .notify(NOTIFICATION_ID, notification("Download failed: ${error.message ?: "unknown error"}"))
                 }
             } finally {
+                localFile?.delete()
                 jobs.remove(id)
                 if (acquiredSlot) runningJobs.decrementAndGet()
                 if (activeJobs.decrementAndGet() == 0) {
@@ -405,6 +421,27 @@ class DownloadService : Service() {
             return null
         }
         return uri
+    }
+
+    private fun publishLocalFile(
+        source: File,
+        title: String,
+        mimeType: String?,
+        settings: DownloadSettings,
+        categoryId: String?
+    ): Uri? {
+        if (!source.isFile || source.length() == 0L) {
+            throw IOException("The downloaded file is empty or unavailable")
+        }
+        val safeName = sanitizeFileName(title)
+        val category = categoryId?.let { id -> settings.categoryRules.firstOrNull { it.id == id } }
+            ?: if (settings.enableCategories) categoryForFileName(safeName, settings.categoryRules) else null
+        val relativePath = category?.let { appendCategoryPath(settings.saveDirectory, it.subfolder) }
+            ?: settings.saveDirectory
+        val mime = mimeType?.takeIf(String::isNotBlank)
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(source.extension.lowercase())
+            ?: "application/octet-stream"
+        return publishFile(source, safeName, relativePath, mime, settings)
     }
 
     private fun publishTorrentFolder(root: File, settings: DownloadSettings): Uri? {
@@ -602,7 +639,62 @@ class DownloadService : Service() {
         private const val EXTRA_WIFI_ONLY = "wifi_only"
         private const val EXTRA_TORRENT_FILE = "torrent_file"
         private const val EXTRA_DASH_REPRESENTATION_ID = "dash_representation_id"
+        private const val EXTRA_LOCAL_FILE = "local_file"
+        private const val EXTRA_MIME_TYPE = "mime_type"
         private val PUBLISH_LOCK = Any()
+        private val localImportScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        fun enqueueDataUrl(
+            context: Context,
+            dataUrl: String,
+            fileName: String,
+            mimeType: String?,
+            sourceUrl: String = dataUrl,
+            onError: (String) -> Unit = {}
+        ) {
+            localImportScope.launch {
+                var sourceFile: File? = null
+                try {
+                    val comma = dataUrl.indexOf(',')
+                    require(dataUrl.startsWith("data:", ignoreCase = true) && comma >= 0) {
+                        "Invalid data URL"
+                    }
+                    val metadata = dataUrl.substring(5, comma)
+                    val embeddedMimeType = metadata.substringBefore(';')
+                        .takeIf(String::isNotBlank)
+                        ?: "text/plain"
+                    val encoded = dataUrl.substring(comma + 1)
+                    val bytes = if (metadata.split(';').any { it.equals("base64", true) }) {
+                        Base64.decode(encoded, Base64.DEFAULT)
+                    } else {
+                        URLDecoder.decode(
+                            encoded.replace("+", "%2B"),
+                            StandardCharsets.UTF_8.name()
+                        ).toByteArray(StandardCharsets.UTF_8)
+                    }
+                    val importedFile = File(context.cacheDir, "lumisera-data-${UUID.randomUUID()}.download")
+                    sourceFile = importedFile
+                    FileOutputStream(importedFile).use { it.write(bytes) }
+                    val id = UUID.randomUUID().toString()
+                    startDownload(
+                        context,
+                        sourceUrl,
+                        null,
+                        fileName,
+                        null,
+                        null,
+                        null,
+                        1,
+                        id,
+                        localFile = importedFile.absolutePath,
+                        mimeType = mimeType?.takeIf(String::isNotBlank) ?: embeddedMimeType
+                    )
+                } catch (error: Exception) {
+                    sourceFile?.delete()
+                    onError(error.message ?: "Unable to save downloaded file")
+                }
+            }
+        }
 
         fun enqueue(
             context: Context,
@@ -666,7 +758,9 @@ class DownloadService : Service() {
             dashRepresentationId: String? = null,
             categoryId: String? = null,
             startPaused: Boolean = false,
-            wifiOnly: Boolean? = null
+            wifiOnly: Boolean? = null,
+            localFile: String? = null,
+            mimeType: String? = null
         ) {
             val intent = Intent(context, DownloadService::class.java)
                 .setAction(ACTION_DOWNLOAD)
@@ -681,6 +775,8 @@ class DownloadService : Service() {
                 .putExtra(EXTRA_DASH_REPRESENTATION_ID, dashRepresentationId)
                 .putExtra(EXTRA_CATEGORY_ID, categoryId)
                 .putExtra(EXTRA_START_PAUSED, startPaused)
+                .putExtra(EXTRA_LOCAL_FILE, localFile)
+                .putExtra(EXTRA_MIME_TYPE, mimeType)
                 .apply { wifiOnly?.let { putExtra(EXTRA_WIFI_ONLY, it) } }
             androidx.core.content.ContextCompat.startForegroundService(context, intent)
         }
