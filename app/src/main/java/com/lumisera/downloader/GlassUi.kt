@@ -10,21 +10,35 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
 fun Modifier.glassPanel(
-    shape: RoundedCornerShape = RoundedCornerShape(20.dp),
-    alpha: Float = 0.72f
+    shape: RoundedCornerShape = RoundedCornerShape(24.dp)
 ): Modifier = this
+    .shadow(
+        elevation = 12.dp,
+        shape = shape,
+        ambientColor = InkPrimary.copy(alpha = 0.10f),
+        spotColor = InkPrimary.copy(alpha = 0.10f)
+    )
     .clip(shape)
-    .background(Color(0xFF141722).copy(alpha = alpha))
+    .background(
+        Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.64f),
+                Color(0xFFE0F2FE).copy(alpha = 0.25f),
+                Color.White.copy(alpha = 0.42f)
+            )
+        )
+    )
     .border(
         BorderStroke(
-            1.dp,
+            1.2.dp,
             Brush.verticalGradient(
-                listOf(Color.White.copy(alpha = 0.22f), Color.White.copy(alpha = 0.05f))
+                listOf(Color.White.copy(alpha = 0.85f), Color.White.copy(alpha = 0.30f))
             )
         ),
         shape
@@ -45,15 +59,15 @@ fun GlassTextField(
         singleLine = true,
         shape = RoundedCornerShape(18.dp),
         colors = OutlinedTextFieldDefaults.colors(
-            focusedTextColor = Color.White,
-            unfocusedTextColor = Color.White,
-            focusedLabelColor = Color(0xFFA5B4FC),
-            unfocusedLabelColor = Color.White.copy(alpha = 0.72f),
-            focusedBorderColor = Color(0xFF8B9EFF),
-            unfocusedBorderColor = Color.White.copy(alpha = 0.30f),
-            focusedContainerColor = Color(0xFF141722).copy(alpha = 0.72f),
-            unfocusedContainerColor = Color(0xFF141722).copy(alpha = 0.62f),
-            cursorColor = Color(0xFFA5B4FC)
+            focusedTextColor = InkPrimary,
+            unfocusedTextColor = InkPrimary,
+            focusedLabelColor = Accent,
+            unfocusedLabelColor = InkSecondary.copy(alpha = 0.78f),
+            focusedBorderColor = Accent,
+            unfocusedBorderColor = InkSecondary.copy(alpha = 0.28f),
+            focusedContainerColor = Color.White.copy(alpha = 0.72f),
+            unfocusedContainerColor = Color.White.copy(alpha = 0.56f),
+            cursorColor = Accent
         )
     )
 }

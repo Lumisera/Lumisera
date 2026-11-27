@@ -11,9 +11,15 @@ class MediaSnifferTest {
     fun detectsMediaByExtensionAndMimeType() {
         assertTrue(MediaSniffer.isMedia("https://cdn.example/video.m3u8?token=x", null))
         assertTrue(MediaSniffer.isMedia("https://cdn.example/audio.flac", null))
+        assertTrue(MediaSniffer.isMedia("https://cdn.example/audio.m4a", null))
+        assertTrue(MediaSniffer.isMedia("https://cdn.example/audio.aac", null))
+        assertTrue(MediaSniffer.isMedia("https://cdn.example/video.mkv", null))
         assertTrue(MediaSniffer.isMedia("https://cdn.example/play", "audio/mpeg"))
         assertTrue(MediaSniffer.isMedia("https://cdn.example/play", "video/mp4"))
         assertFalse(MediaSniffer.isMedia("https://cdn.example/article.html", "text/html"))
+        assertEquals(DetectedMediaType.HLS, MediaSniffer.typeFor("https://cdn.example/master.m3u8", null))
+        assertEquals(DetectedMediaType.AUDIO, MediaSniffer.typeFor("https://cdn.example/play", "audio/mpeg"))
+        assertEquals("1080P", mediaQualityBadge("https://cdn.example/video_1080p.m3u8"))
     }
 
     @Test
@@ -27,13 +33,27 @@ class MediaSnifferTest {
     fun browserInputDistinguishesUrlsAndSearches() {
         assertEquals("https://example.com/path", normalizeBrowserInput("example.com/path"))
         assertEquals("http://example.com", normalizeBrowserInput("http://example.com"))
-        assertEquals("https://www.google.com/search?q=hello+world", normalizeBrowserInput("hello world"))
+        assertEquals("https://www.bing.com/search?q=hello+world", normalizeBrowserInput("hello world"))
         assertEquals(
             "https://duckduckgo.com/?q=hello+world",
             normalizeBrowserInput("hello world", SearchEngine.DUCKDUCKGO)
         )
         assertNull(normalizeBrowserInput(""))
         assertNull(normalizeBrowserInput("javascript:alert(1)"))
+    }
+
+    @Test
+    fun clipboardDownloadLinksAcceptOnlyHttpAndMagnetLinks() {
+        assertEquals(
+            "https://cdn.example/video.mp4",
+            clipboardDownloadLink("Download this: https://cdn.example/video.mp4")
+        )
+        assertEquals(
+            "magnet:?xt=urn:btih:abc",
+            clipboardDownloadLink("magnet:?xt=urn:btih:abc")
+        )
+        assertNull(clipboardDownloadLink("javascript:alert(1)"))
+        assertNull(clipboardDownloadLink("https://"))
     }
 
     @Test
@@ -46,6 +66,11 @@ class MediaSnifferTest {
             "https://search.brave.com/search?q=hello+world",
             normalizeBrowserInput("hello world", SearchEngine.BRAVE)
         )
+        assertEquals(
+            "https://www.google.com/search?q=hello+world",
+            normalizeBrowserInput("hello world", SearchEngine.GOOGLE)
+        )
+        assertEquals(SearchEngine.BING, DownloadSettings().searchEngine)
     }
 
     @Test

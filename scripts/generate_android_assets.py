@@ -50,7 +50,7 @@ colors = RES / "values"
 colors.mkdir(parents=True, exist_ok=True)
 (colors / "launcher_colors.xml").write_text(
     '<?xml version="1.0" encoding="utf-8"?>\n'
-    '<resources><color name="launcher_background">#101522</color></resources>\n',
+    '<resources><color name="launcher_background">#E0F2FE</color></resources>\n',
     encoding="utf-8",
 )
 

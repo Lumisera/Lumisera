@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.app.DownloadManager
+import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.ClipboardManager
@@ -22,6 +23,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -48,6 +50,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.clickable
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyRow
@@ -68,6 +72,8 @@ import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.FindInPage
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Refresh
@@ -80,7 +86,6 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Button
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.DropdownMenu
@@ -117,7 +122,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -126,6 +131,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
+import androidx.compose.animation.core.spring
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import androidx.core.content.ContextCompat
@@ -162,26 +168,15 @@ class MainActivity : ComponentActivity() {
         receiveExternalIntent(intent)
 
         setContent {
-            MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = Color(0xFF8B9EFF),
-                    secondary = Color(0xFFA5B4FC),
-                    background = Color(0xFF0B0D14),
-                    surface = Color(0xFF141722),
-                    onPrimary = Color(0xFF10131C),
-                    onSecondary = Color(0xFF10131C),
-                    onBackground = Color.White,
-                    onSurface = Color.White
-                )
-            ) {
+            LumiseraTheme {
                 Box(Modifier.fillMaxSize()) {
                     Image(
                         painter = painterResource(R.drawable.app_bg),
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize().blur(3.dp)
+                        modifier = Modifier.fillMaxSize()
                     )
-                    Box(Modifier.fillMaxSize().background(Color(0x880B0D14)))
+                    Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.06f)))
                     DownloadManagerApp(
                         incomingDownload = incomingDownload,
                         onIncomingHandled = { incomingDownload = null }
@@ -267,6 +262,26 @@ internal fun extractSharedDownloadUrl(text: String): String? {
     return match?.takeIf(String::isNotBlank)
 }
 
+internal fun clipboardDownloadLink(text: String?): String? {
+    val candidate = text?.let(::extractSharedDownloadUrl) ?: return null
+    val parsed = runCatching { URI(candidate) }.getOrNull() ?: return null
+    return when (parsed.scheme?.lowercase()) {
+        "http", "https" -> candidate.takeIf { !parsed.host.isNullOrBlank() }
+        "magnet" -> candidate.takeIf {
+            candidate.startsWith("magnet:?", ignoreCase = true) &&
+                candidate.substringAfter("magnet:?", missingDelimiterValue = "").isNotBlank()
+        }
+        else -> null
+    }
+}
+
+private fun readClipboardDownloadLink(context: Context): String? {
+    val clipboard = context.getSystemService(ClipboardManager::class.java)
+    val text = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
+        ?.getItemAt(0)?.coerceToText(context)?.toString()
+    return clipboardDownloadLink(text)
+}
+
 private fun cacheTorrent(context: Context, uri: Uri): File {
     val torrent = File(context.filesDir, "torrents/torrent-${System.currentTimeMillis()}.torrent")
     val directory = torrent.parentFile ?: throw IOException("Unable to create torrent cache")
@@ -324,9 +339,9 @@ private fun DownloadManagerApp(
             NavigationBar(
                 modifier = Modifier
                     .padding(horizontal = 16.dp, vertical = 8.dp)
-                    .glassPanel(CircleShape, 0.72f),
+                    .glassPanel(CircleShape),
                 containerColor = Color.Transparent,
-                contentColor = Color.White,
+                contentColor = InkPrimary,
                 tonalElevation = 0.dp
             ) {
                 listOf("Downloads", "Browser", "Search", "Settings").forEachIndexed { index, label ->
@@ -338,8 +353,8 @@ private fun DownloadManagerApp(
                                 badge = {
                                     if (index == 0 && activeDownloadCount > 0) {
                                         Badge(
-                                            containerColor = Color(0xFF8B9EFF),
-                                            contentColor = Color(0xFF10131C)
+                                            containerColor = AccentBright,
+                                            contentColor = InkPrimary
                                         ) { Text(activeDownloadCount.toString()) }
                                     }
                                 }
@@ -357,11 +372,11 @@ private fun DownloadManagerApp(
                         },
                         label = { Text(label) },
                         colors = androidx.compose.material3.NavigationBarItemDefaults.colors(
-                            selectedIconColor = Color.White,
-                            selectedTextColor = Color.White,
-                            unselectedIconColor = Color.White.copy(alpha = 0.68f),
-                            unselectedTextColor = Color.White.copy(alpha = 0.68f),
-                            indicatorColor = Color(0xFF8B9EFF).copy(alpha = 0.24f)
+                            selectedIconColor = Accent,
+                            selectedTextColor = Accent,
+                            unselectedIconColor = InkSecondary.copy(alpha = 0.72f),
+                            unselectedTextColor = InkSecondary.copy(alpha = 0.72f),
+                            indicatorColor = AccentBright.copy(alpha = 0.18f)
                         )
                     )
                 }
@@ -370,7 +385,11 @@ private fun DownloadManagerApp(
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (selected) {
-                0 -> DownloadsScreen(incomingDownload, onIncomingHandled)
+                0 -> DownloadsScreen(
+                    incomingDownload,
+                    onIncomingHandled,
+                    onOpenBrowser = { selected = 1 }
+                )
                 1 -> BrowserScreen(browserSession)
                 2 -> SearchScreen()
                 else -> SettingsScreen(
@@ -391,6 +410,7 @@ private fun DownloadManagerApp(
 private fun DownloadsScreen(
     incomingDownload: ExternalDownloadRequest?,
     onIncomingHandled: () -> Unit,
+    onOpenBrowser: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -403,6 +423,7 @@ private fun DownloadsScreen(
     var category by remember { mutableStateOf("All") }
     var showAddDialog by remember { mutableStateOf(false) }
     var liveSpeed by remember { mutableStateOf("0") }
+    var clipboardLink by remember { mutableStateOf(readClipboardDownloadLink(context)) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(incomingDownload?.requestId) {
         incomingDownload?.let { request ->
@@ -422,6 +443,17 @@ private fun DownloadsScreen(
             } catch (error: Exception) {
                 Toast.makeText(context, error.message ?: "Unable to add torrent", Toast.LENGTH_LONG).show()
             }
+        }
+    }
+    fun downloadClipboardLink() {
+        val link = clipboardLink ?: return
+        try {
+            DownloadService.enqueue(context, link, threads = threadCount.toInt())
+            clipboardLink = null
+            records = DownloadHistory.all(context)
+            Toast.makeText(context, "Download added", Toast.LENGTH_SHORT).show()
+        } catch (error: IllegalArgumentException) {
+            Toast.makeText(context, error.message ?: "Invalid clipboard link", Toast.LENGTH_LONG).show()
         }
     }
     LaunchedEffect(context) {
@@ -468,15 +500,28 @@ private fun DownloadsScreen(
                 Text(
                     "Downloads",
                     style = MaterialTheme.typography.headlineMedium,
-                    color = Color.White,
+                    color = InkPrimary,
                     modifier = Modifier.weight(1f)
                 )
+                val completedCount = records.count { it.state == "Completed" }
+                if (completedCount > 0) {
+                    TextButton(onClick = {
+                        records.filter { it.state == "Completed" }
+                            .forEach { DownloadHistory.remove(context, it.id) }
+                        records = DownloadHistory.all(context)
+                    }) {
+                        Text("Clear Completed", color = Accent)
+                    }
+                }
                 Text(
                     "↓ $liveSpeed KB/s",
-                    color = Color(0xFFA5B4FC),
+                    color = Accent,
                     style = MaterialTheme.typography.labelLarge,
-                    modifier = Modifier.glassPanel(CircleShape, 0.72f).padding(horizontal = 14.dp, vertical = 8.dp)
+                    modifier = Modifier.glassPanel(CircleShape).padding(horizontal = 14.dp, vertical = 8.dp)
                 )
+            }
+            if (clipboardLink != null) {
+                GlassButton("Paste & Download from Clipboard", ::downloadClipboardLink)
             }
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(categories) { item ->
@@ -485,15 +530,15 @@ private fun DownloadsScreen(
                         onClick = { category = item },
                         label = { Text(item) },
                         colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = Color(0xFF8B9EFF).copy(alpha = 0.25f),
-                            selectedLabelColor = Color.White,
-                            labelColor = Color.White.copy(alpha = 0.80f)
+                            selectedContainerColor = Accent.copy(alpha = 0.25f),
+                            selectedLabelColor = InkPrimary,
+                            labelColor = InkPrimary.copy(alpha = 0.80f)
                         ),
                         border = FilterChipDefaults.filterChipBorder(
                             enabled = true,
                             selected = category == item,
-                            borderColor = Color.White.copy(alpha = 0.18f),
-                            selectedBorderColor = Color(0xFF8B9EFF).copy(alpha = 0.60f)
+                            borderColor = InkPrimary.copy(alpha = 0.18f),
+                            selectedBorderColor = Accent.copy(alpha = 0.60f)
                         )
                     )
                 }
@@ -510,7 +555,40 @@ private fun DownloadsScreen(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(visibleRecords, key = DownloadRecord::id) { record ->
+                if (visibleRecords.isEmpty()) {
+                    item {
+                        Box(Modifier.fillParentMaxSize(), contentAlignment = Alignment.Center) {
+                            Column(
+                                Modifier.fillMaxWidth().padding(vertical = 32.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Download,
+                                    contentDescription = null,
+                                    tint = Accent,
+                                    modifier = Modifier.size(52.dp)
+                                )
+                                Text(
+                                    if (records.isEmpty()) "Ready for your first download" else "No downloads in this view",
+                                    color = InkPrimary,
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                if (records.isEmpty()) {
+                                    GlassButton("Paste Link") {
+                                        clipboardLink = readClipboardDownloadLink(context)
+                                        url = clipboardLink.orEmpty()
+                                        showAddDialog = true
+                                    }
+                                    GlassButton("Open Browser", onOpenBrowser)
+                                    GlassButton("Pick .torrent") {
+                                        torrentPicker.launch("application/x-bittorrent")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else items(visibleRecords, key = DownloadRecord::id) { record ->
                     DownloadCard(
                         record = record,
                         onOpen = {
@@ -539,16 +617,15 @@ private fun DownloadsScreen(
         }
         FloatingActionButton(
             onClick = {
-                val clipboard = context.getSystemService(ClipboardManager::class.java)
-                url = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
-                    ?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                clipboardLink = readClipboardDownloadLink(context)
+                url = clipboardLink.orEmpty()
                 pendingTorrentUri = null
                 requestHeaders = null
                 showAddDialog = true
             },
             modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 16.dp),
-            containerColor = Color(0xFF8B9EFF),
-            contentColor = Color(0xFF10131C)
+            containerColor = Accent,
+            contentColor = InkPrimary
         ) {
             Icon(Icons.Rounded.Add, contentDescription = "Add download")
         }
@@ -561,6 +638,9 @@ private fun DownloadsScreen(
                 pendingTorrentUri = null
                 requestHeaders = null
             },
+            modifier = Modifier.animateContentSize(
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f)
+            ),
             title = { Text(if (pendingTorrentUri != null) "Add torrent" else "Add download") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -575,6 +655,13 @@ private fun DownloadsScreen(
                         },
                         "HTTP(S) link or magnet"
                     )
+                    clipboardLink?.let { link ->
+                        GlassButton("Paste & Download from Clipboard") {
+                            clipboardLink = link
+                            downloadClipboardLink()
+                            showAddDialog = false
+                        }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         GlassButton("Paste link") {
                             val clipboard = context.getSystemService(ClipboardManager::class.java)
@@ -591,7 +678,7 @@ private fun DownloadsScreen(
                         }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Connections: ${threadCount.toInt()}", color = Color.White)
+                        Text("Connections: ${threadCount.toInt()}", color = InkPrimary)
                         Slider(
                             value = threadCount,
                             onValueChange = { threadCount = it },
@@ -643,7 +730,7 @@ private fun DownloadsScreen(
                     } catch (error: IllegalArgumentException) {
                         Toast.makeText(context, error.message ?: "Invalid URL", Toast.LENGTH_LONG).show()
                     }
-                }) { Text("Download", color = Color(0xFF8B9EFF)) }
+                }) { Text("Download", color = Accent) }
             },
             dismissButton = {
                 TextButton(onClick = {
@@ -652,9 +739,9 @@ private fun DownloadsScreen(
                     requestHeaders = null
                 }) { Text("Cancel") }
             },
-            containerColor = Color(0xFF141722),
-            titleContentColor = Color.White,
-            textContentColor = Color.White
+            containerColor = GlassSurface,
+            titleContentColor = InkPrimary,
+            textContentColor = InkPrimary
         )
     }
 }
@@ -676,24 +763,24 @@ private fun DownloadCard(
         }
     }
     Column(Modifier.fillMaxWidth().glassPanel().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(record.title, style = MaterialTheme.typography.titleMedium, color = Color.White)
-        Text(record.state, color = Color.White.copy(alpha = 0.84f))
+        Text(record.title, style = MaterialTheme.typography.titleMedium, color = InkPrimary)
+        Text(record.state, color = InkPrimary.copy(alpha = 0.84f))
         if (nativeProgress != null) {
             LinearProgressIndicator(
                 progress = { (nativeProgress!!.percent / 100.0).toFloat().coerceIn(0f, 1f) },
                 modifier = Modifier.fillMaxWidth(),
-                color = Color(0xFF8B9EFF),
-                trackColor = Color.White.copy(alpha = 0.18f)
+                color = Accent,
+                trackColor = InkPrimary.copy(alpha = 0.18f)
             )
             val stats = nativeProgress!!
             Text(
                 "${stats.percent.toInt()}% · ↓ ${stats.downloadSpeedBytesPerSecond / 1024uL} KB/s · ↑ ${stats.uploadSpeedBytesPerSecond / 1024uL} KB/s · ${stats.peerCount} peers",
                 style = MaterialTheme.typography.bodySmall,
-                color = Color.White.copy(alpha = 0.82f)
+                color = InkPrimary.copy(alpha = 0.82f)
             )
         }
-        if (record.error != null) Text(record.error, color = Color(0xFFFFB4AB))
-        Text(record.url, style = MaterialTheme.typography.bodySmall, maxLines = 2, color = Color.White.copy(alpha = 0.70f))
+        if (record.error != null) Text(record.error, color = Color(0xFFB91C1C))
+        Text(record.url, style = MaterialTheme.typography.bodySmall, maxLines = 2, color = InkPrimary.copy(alpha = 0.70f))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (record.mediaUri != null) GlassButton("Open", onOpen)
             when (record.state) {
@@ -725,8 +812,13 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
     var showHistory by remember { mutableStateOf(false) }
     var showMediaSheet by remember { mutableStateOf(false) }
     var showFind by remember { mutableStateOf(false) }
+    var showShieldDialog by remember { mutableStateOf(false) }
     var findText by remember { mutableStateOf("") }
-    var blockedCount by remember { mutableIntStateOf(0) }
+    var adBlockEnabled by remember {
+        mutableStateOf(DownloadSettingsStore.read(context).adBlockEnabled)
+    }
+    var filterCount by remember { mutableIntStateOf(HostBlocklist.size()) }
+    var updatingFilters by remember { mutableStateOf(false) }
     var mediaQualities by remember { mutableStateOf<Map<String, List<DownloadQuality>>>(emptyMap()) }
     var loadingQualityUrl by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
@@ -754,8 +846,16 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
         }
         activeTab.address = target
         activeTab.detectedMedia.clear()
+        activeTab.blockedCount = 0
         mediaQualities = emptyMap()
         activeTab.webView?.loadUrl(target)
+    }
+
+    fun setAdBlockEnabled(enabled: Boolean) {
+        val settings = DownloadSettingsStore.read(context).copy(adBlockEnabled = enabled)
+        DownloadSettingsStore.write(context, settings)
+        adBlockEnabled = enabled
+        tabs.forEach { it.webView?.reload() }
     }
 
     fun loadMediaQualities(media: DetectedMedia) {
@@ -835,27 +935,27 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                 singleLine = true,
                 shape = RoundedCornerShape(20.dp),
                 colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White,
-                    focusedLabelColor = Color(0xFFA5B4FC),
-                    unfocusedLabelColor = Color.White.copy(alpha = 0.72f),
-                    focusedBorderColor = Color(0xFF8B9EFF),
-                    unfocusedBorderColor = Color.White.copy(alpha = 0.30f),
-                    focusedContainerColor = Color(0xFF141722).copy(alpha = 0.72f),
-                    unfocusedContainerColor = Color(0xFF141722).copy(alpha = 0.62f),
-                    cursorColor = Color(0xFFA5B4FC)
+                    focusedTextColor = InkPrimary,
+                    unfocusedTextColor = InkPrimary,
+                    focusedLabelColor = AccentBright,
+                    unfocusedLabelColor = InkPrimary.copy(alpha = 0.72f),
+                    focusedBorderColor = Accent,
+                    unfocusedBorderColor = InkPrimary.copy(alpha = 0.30f),
+                    focusedContainerColor = GlassSurface.copy(alpha = 0.72f),
+                    unfocusedContainerColor = GlassSurface.copy(alpha = 0.62f),
+                    cursorColor = AccentBright
                 )
             )
             IconButton(onClick = { navigate(activeTab.address) }) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Go", tint = Color.White)
+                Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Go", tint = InkPrimary)
             }
         }
         if (activeTab.progress < 100) {
             androidx.compose.material3.LinearProgressIndicator(
                 progress = { activeTab.progress / 100f },
                 modifier = Modifier.fillMaxWidth().height(2.dp),
-                color = Color(0xFF8B9EFF),
-                trackColor = Color.White.copy(alpha = 0.18f)
+                color = Accent,
+                trackColor = InkPrimary.copy(alpha = 0.18f)
             )
         }
         LazyRow(
@@ -941,9 +1041,38 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                 BrowserAction(Icons.Rounded.Tab, "Tabs ${tabs.size}") { showTabSheet = true }
             }
             item {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Security, "Ad blocker", tint = Color.White.copy(alpha = 0.75f), modifier = Modifier.size(18.dp))
-                    Text("$blockedCount", color = Color.White.copy(alpha = 0.75f), style = MaterialTheme.typography.labelSmall)
+                if (activeTab.detectedMedia.isNotEmpty()) {
+                    BadgedBox(
+                        badge = {
+                            Badge(
+                                containerColor = AccentBright,
+                                contentColor = Color.White
+                            ) { Text(activeTab.detectedMedia.size.toString()) }
+                        }
+                    ) {
+                        IconButton(onClick = { showMediaSheet = true }) {
+                            Icon(Icons.Rounded.Download, "Media Grabber", tint = Accent)
+                        }
+                    }
+                }
+            }
+            item {
+                BadgedBox(
+                    badge = {
+                        if (activeTab.blockedCount > 0) {
+                            Badge(containerColor = Accent, contentColor = Color.White) {
+                                Text(activeTab.blockedCount.toString())
+                            }
+                        }
+                    }
+                ) {
+                    IconButton(onClick = { showShieldDialog = true }) {
+                        Icon(
+                            Icons.Rounded.Security,
+                            contentDescription = "uBlock Shield",
+                            tint = if (adBlockEnabled) Accent else InkSecondary
+                        )
+                    }
                 }
             }
         }
@@ -959,18 +1088,23 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                     modifier = Modifier.weight(1f)
                 )
                 IconButton(onClick = { activeTab.webView?.findNext(true) }) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Next match", tint = Color.White)
+                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Next match", tint = InkPrimary)
                 }
                 IconButton(onClick = {
                     activeTab.webView?.clearMatches()
                     showFind = false
                 }) {
-                    Icon(Icons.Rounded.Close, "Close find", tint = Color.White)
+                    Icon(Icons.Rounded.Close, "Close find", tint = InkPrimary)
                 }
             }
         }
         Box(
-            Modifier.weight(1f).fillMaxWidth().glassPanel(RoundedCornerShape(18.dp), 0.20f)
+            Modifier.weight(1f).fillMaxWidth()
+                .background(
+                    if (activeTab.forceDark) Color(0xFF0F172A) else Color.White,
+                    RoundedCornerShape(20.dp)
+                )
+                .clip(RoundedCornerShape(20.dp))
         ) {
             tabs.forEach { tab ->
                 AndroidView(
@@ -981,16 +1115,40 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
-                            setBackgroundColor(AndroidColor.TRANSPARENT)
+                            setBackgroundColor(
+                                if (tab.forceDark) AndroidColor.rgb(15, 23, 42) else AndroidColor.WHITE
+                            )
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
                             settings.allowFileAccess = false
                             settings.allowContentAccess = false
                             settings.safeBrowsingEnabled = true
                             settings.setSupportMultipleWindows(true)
-                            settings.javaScriptCanOpenWindowsAutomatically = true
+                            settings.javaScriptCanOpenWindowsAutomatically = false
                             tab.defaultUserAgent = settings.userAgentString
                             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            addJavascriptInterface(
+                                LumiseraGrabberBridge(
+                                    onMediaFound = { target, mimeType ->
+                                        if (MediaSniffer.isMedia(target, mimeType)) {
+                                            (context as? ComponentActivity)?.runOnUiThread {
+                                                tab.addMedia(
+                                                    target,
+                                                    tab.webView?.settings?.userAgentString ?: tab.defaultUserAgent,
+                                                    tab.webView?.url ?: tab.address,
+                                                    mimeType
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onCosmeticBlocks = { count ->
+                                        (context as? ComponentActivity)?.runOnUiThread {
+                                            tab.blockedCount += count.coerceIn(0, 10_000)
+                                        }
+                                    }
+                                ),
+                                "LumiseraGrabber"
+                            )
                             webChromeClient = object : WebChromeClient() {
                                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                     tab.progress = newProgress
@@ -1006,11 +1164,10 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                                     isUserGesture: Boolean,
                                     resultMsg: android.os.Message?
                                 ): Boolean {
-                                    if (DownloadSettingsStore.read(context).adBlockEnabled) {
-                                        blockedCount++
-                                        return false
+                                    (context as? ComponentActivity)?.runOnUiThread {
+                                        tab.blockedCount++
                                     }
-                                    return super.onCreateWindow(view, isDialog, isUserGesture, resultMsg)
+                                    return false
                                 }
                             }
                             webViewClient = object : WebViewClient() {
@@ -1024,7 +1181,7 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                                             request.url.host?.let(HostBlocklist::contains) == true)
                                     ) {
                                         (context as? ComponentActivity)?.runOnUiThread {
-                                            blockedCount++
+                                            tab.blockedCount++
                                         }
                                         return WebResourceResponse(
                                             "text/plain",
@@ -1046,6 +1203,9 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
 
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                                     tab.progress = 0
+                                    tab.loadError = null
+                                    tab.detectedMedia.clear()
+                                    tab.blockedCount = 0
                                     if (!url.isNullOrBlank()) tab.address = url
                                 }
 
@@ -1054,12 +1214,34 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                                     if (!url.isNullOrBlank()) tab.address = url
                                     view?.let { BrowserHistory.add(context, tab.title, it.url.orEmpty()) }
                                     tab.swipeRefresh?.isRefreshing = false
+                                    view?.evaluateJavascript(MEDIA_SNIFFER_SCRIPT, null)
+                                    if (DownloadSettingsStore.read(context).adBlockEnabled) {
+                                        view?.evaluateJavascript(COSMETIC_AD_BLOCK_SCRIPT, null)
+                                    } else {
+                                        view?.evaluateJavascript(REMOVE_COSMETIC_AD_BLOCK_SCRIPT, null)
+                                    }
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    error: android.webkit.WebResourceError?
+                                ) {
+                                    if (request?.isForMainFrame == true) {
+                                        tab.loadError = error?.description?.toString()
+                                            ?: "This page could not be loaded."
+                                    }
                                 }
                             }
                             setDownloadListener(
                                 DownloadListener { target, userAgent, _, mimeType, _ ->
                                     if (MediaSniffer.isMedia(target, mimeType)) {
-                                        tab.addMedia(target, userAgent ?: tab.defaultUserAgent, tab.webView?.url ?: tab.address)
+                                        tab.addMedia(
+                                            target,
+                                            userAgent ?: tab.defaultUserAgent,
+                                            tab.webView?.url ?: tab.address,
+                                            mimeType
+                                        )
                                     } else {
                                         Toast.makeText(context, "Unsupported download type", Toast.LENGTH_LONG).show()
                                     }
@@ -1068,8 +1250,8 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                             tab.webView = this
                         }
                         val refresh = SwipeRefreshLayout(viewContext).apply {
-                            setColorSchemeColors(AndroidColor.WHITE)
-                            setProgressBackgroundColorSchemeColor(AndroidColor.DKGRAY)
+                            setColorSchemeColors(AndroidColor.rgb(14, 165, 233))
+                            setProgressBackgroundColorSchemeColor(AndroidColor.WHITE)
                             setOnRefreshListener { webView.reload() }
                             addView(
                                 webView,
@@ -1089,6 +1271,9 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
                         view.visibility = if (tab.id == selectedTabId) View.VISIBLE else View.GONE
+                        tab.webView?.setBackgroundColor(
+                            if (tab.forceDark) AndroidColor.rgb(15, 23, 42) else AndroidColor.WHITE
+                        )
                     },
                     onRelease = { view ->
                         tab.webView?.let {
@@ -1101,10 +1286,17 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                     }
                 )
             }
-        }
-        if (activeTab.detectedMedia.isNotEmpty()) {
-            GlassButton("Detected media (${activeTab.detectedMedia.size}) · Download") {
-                showMediaSheet = true
+            activeTab.loadError?.let { error ->
+                Column(
+                    Modifier.align(Alignment.Center).fillMaxWidth(0.88f)
+                        .glassPanel().padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Unable to load this page", style = MaterialTheme.typography.titleMedium, color = InkPrimary)
+                    Text(error, color = InkSecondary)
+                    GlassButton("Retry") { activeTab.webView?.reload() }
+                }
             }
         }
     }
@@ -1201,61 +1393,114 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
     }
 
     if (showMediaSheet) {
-        ModalBottomSheet(onDismissRequest = { showMediaSheet = false }) {
-            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Detected media", style = MaterialTheme.typography.titleLarge)
+        ModalBottomSheet(
+            onDismissRequest = { showMediaSheet = false },
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            containerColor = Color.White.copy(alpha = 0.96f),
+            contentColor = InkPrimary
+        ) {
+            Column(
+                Modifier.fillMaxWidth()
+                    .animateContentSize(
+                        animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f)
+                    )
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Media Grabber", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                    TextButton(onClick = {
+                        activeTab.detectedMedia.clear()
+                        mediaQualities = emptyMap()
+                    }) { Text("Clear list", color = Accent) }
+                }
                 Text(
                     "Same-origin cookies are used only for the active Lumisera request and are not saved. Android's system fallback does not receive cookies.",
-                    style = MaterialTheme.typography.bodySmall
+                    style = MaterialTheme.typography.bodySmall,
+                    color = InkSecondary
                 )
-                activeTab.detectedMedia.forEach { media ->
-                    Column(Modifier.fillMaxWidth().glassPanel().padding(12.dp)) {
-                        Text(media.url, maxLines = 2)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GlassButton("Lumisera") {
-                            try {
-                                DownloadService.enqueue(
-                                    context,
-                                    media.url,
-                                    media.userAgent,
-                                    referer = media.referer,
-                                    cookie = sameOriginCookie(media.url, media.referer)
-                                )
-                                activeTab.detectedMedia.remove(media)
-                                if (activeTab.detectedMedia.isEmpty()) showMediaSheet = false
-                            } catch (error: IllegalArgumentException) {
-                                Toast.makeText(context, error.message ?: "Unsupported media URL", Toast.LENGTH_LONG).show()
-                            }
-                            }
-                            GlassButton("Android system") {
-                                try {
-                                    enqueueSystemDownload(context, media)
-                                    activeTab.detectedMedia.remove(media)
-                                    if (activeTab.detectedMedia.isEmpty()) showMediaSheet = false
-                                } catch (error: Exception) {
-                                    Toast.makeText(context, error.message ?: "System download failed", Toast.LENGTH_LONG).show()
-                                }
-                            }
-                            if (DownloadSettingsStore.read(context).hlsDashPluginEnabled &&
-                                (media.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true) ||
-                                    media.url.substringBefore('?').endsWith(".mpd", ignoreCase = true))
-                            ) {
-                                val qualities = mediaQualities[media.url]
-                                if (qualities == null) {
-                                    GlassButton(
-                                        if (loadingQualityUrl == media.url) "Loading qualities…" else "Choose quality"
-                                    ) {
-                                        if (loadingQualityUrl == null) loadMediaQualities(media)
+                DetectedMediaType.entries.forEach { mediaType ->
+                    val matchingMedia = activeTab.detectedMedia.filter {
+                        MediaSniffer.typeFor(it.url, it.mimeType) == mediaType
+                    }
+                    if (matchingMedia.isNotEmpty()) {
+                        Text(mediaType.label, style = MaterialTheme.typography.titleMedium, color = Accent)
+                        matchingMedia.forEach { media ->
+                            Column(Modifier.fillMaxWidth().glassPanel().padding(12.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        mediaType.label,
+                                        color = InkPrimary,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    mediaQualityBadge(media.url)?.let { quality ->
+                                        Text(
+                                            quality,
+                                            color = Accent,
+                                            style = MaterialTheme.typography.labelLarge
+                                        )
                                     }
-                                } else {
-                                    qualities.forEachIndexed { index, quality ->
+                                }
+                                Text(media.url, maxLines = 2, color = InkSecondary)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    GlassButton("Copy URL") {
+                                        context.getSystemService(ClipboardManager::class.java)
+                                            ?.setPrimaryClip(ClipData.newPlainText("Media URL", media.url))
+                                        Toast.makeText(context, "Media URL copied", Toast.LENGTH_SHORT).show()
+                                    }
+                                    GlassButton("Download") {
+                                        try {
+                                            DownloadService.enqueue(
+                                                context,
+                                                media.url,
+                                                media.userAgent,
+                                                referer = media.referer,
+                                                cookie = sameOriginCookie(media.url, media.referer)
+                                            )
+                                            activeTab.detectedMedia.remove(media)
+                                            if (activeTab.detectedMedia.isEmpty()) showMediaSheet = false
+                                        } catch (error: IllegalArgumentException) {
+                                            Toast.makeText(
+                                                context,
+                                                error.message ?: "Unsupported media URL",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    }
+                                    GlassButton("Android system") {
+                                        try {
+                                            enqueueSystemDownload(context, media)
+                                            activeTab.detectedMedia.remove(media)
+                                            if (activeTab.detectedMedia.isEmpty()) showMediaSheet = false
+                                        } catch (error: Exception) {
+                                            Toast.makeText(
+                                                context,
+                                                error.message ?: "System download failed",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    }
+                                }
+                                if (mediaType in setOf(DetectedMediaType.HLS, DetectedMediaType.DASH) &&
+                                    DownloadSettingsStore.read(context).hlsDashPluginEnabled
+                                ) {
+                                    val qualities = mediaQualities[media.url]
+                                    if (qualities == null) {
                                         GlassButton(
-                                            "Download ${quality.label}" +
-                                                if (index == 0 && DownloadSettingsStore.read(context).hlsDashPluginEnabled) {
-                                                    " · Preferred"
-                                                } else ""
+                                            if (loadingQualityUrl == media.url) "Loading qualities…" else "Choose quality"
                                         ) {
-                                            enqueueQuality(media, quality)
+                                            if (loadingQualityUrl == null) loadMediaQualities(media)
+                                        }
+                                    } else {
+                                        qualities.forEachIndexed { index, quality ->
+                                            GlassButton(
+                                                "Download ${quality.label}" +
+                                                    if (index == 0) " · Preferred" else ""
+                                            ) {
+                                                enqueueQuality(media, quality)
+                                            }
                                         }
                                     }
                                 }
@@ -1266,10 +1511,185 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
             }
         }
     }
+
+    if (showShieldDialog) {
+        AlertDialog(
+            onDismissRequest = { showShieldDialog = false },
+            modifier = Modifier.animateContentSize(
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f)
+            ),
+            shape = RoundedCornerShape(24.dp),
+            containerColor = Color.White.copy(alpha = 0.96f),
+            titleContentColor = InkPrimary,
+            textContentColor = InkSecondary,
+            title = { Text("uBlock Shield") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SettingsToggle("Block Ads & Trackers", adBlockEnabled, ::setAdBlockEnabled)
+                    Text("${activeTab.blockedCount} blocked on this page", color = Accent)
+                    Text("$filterCount active filter rules", color = InkSecondary)
+                    GlassButton(if (updatingFilters) "Updating filters…" else "Update uBlock Origin Filters") {
+                        if (!updatingFilters) {
+                            scope.launch {
+                                updatingFilters = true
+                                try {
+                                    filterCount = withContext(Dispatchers.IO) {
+                                        HostBlocklist.update(context)
+                                    }
+                                    Toast.makeText(
+                                        context,
+                                        "Filters updated: $filterCount active rules",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } catch (error: Exception) {
+                                    Toast.makeText(
+                                        context,
+                                        error.message ?: "Unable to update filters",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                } finally {
+                                    updatingFilters = false
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showShieldDialog = false }) { Text("Done", color = Accent) }
+            }
+        )
+    }
 }
 
 private const val DESKTOP_USER_AGENT =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+private val MEDIA_SNIFFER_SCRIPT = """
+    (function () {
+      if (window.__lumiseraGrabberInstalled) return;
+      window.__lumiseraGrabberInstalled = true;
+      function capture(value, mimeType) {
+        try {
+          var url = new URL(value, document.baseURI);
+          if ((url.protocol === 'http:' || url.protocol === 'https:') &&
+              window.LumiseraGrabber && window.LumiseraGrabber.capture) {
+            window.LumiseraGrabber.capture(url.href, mimeType || '');
+          }
+        } catch (_) {}
+      }
+      function inspect(node) {
+        if (!node || node.nodeType !== 1) return;
+        if (node.matches('video, audio, source')) {
+          var type = node.tagName === 'AUDIO' ? 'audio/*' :
+            (node.tagName === 'VIDEO' ? 'video/*' : node.type);
+          capture(node.currentSrc || node.src || node.getAttribute('src'), type);
+        }
+        node.querySelectorAll && node.querySelectorAll('video, audio, source').forEach(function (item) {
+          var type = item.tagName === 'AUDIO' ? 'audio/*' :
+            (item.tagName === 'VIDEO' ? 'video/*' : item.type);
+          capture(item.currentSrc || item.src || item.getAttribute('src'), type);
+        });
+      }
+      document.querySelectorAll('video, audio, source').forEach(inspect);
+      document.addEventListener('play', function (event) { inspect(event.target); }, true);
+      new MutationObserver(function (records) {
+        records.forEach(function (record) {
+          if (record.type === 'attributes') inspect(record.target);
+          record.addedNodes.forEach(inspect);
+        });
+      }).observe(document.documentElement, {
+        childList: true, subtree: true, attributes: true, attributeFilter: ['src']
+      });
+      if (window.fetch) {
+        var originalFetch = window.fetch;
+        window.fetch = function (input) {
+          var requestedUrl = typeof input === 'string' ? input : input && input.url;
+          capture(requestedUrl);
+          return originalFetch.apply(this, arguments).then(function (response) {
+            capture(response.url || requestedUrl,
+              response.headers && response.headers.get('content-type'));
+            return response;
+          });
+        };
+      }
+      var originalOpen = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function (method, url) {
+        capture(url);
+        this.addEventListener('load', function () {
+          capture(url, this.getResponseHeader('content-type'));
+        });
+        return originalOpen.apply(this, arguments);
+      };
+    })();
+""".trimIndent()
+
+private val COSMETIC_AD_BLOCK_SCRIPT = """
+    (function () {
+      var selectors = 'ins.adsbygoogle, [id^="div-gpt-ad"], .ad-banner, .popup-overlay, ' +
+        '[class*="sponsored"], iframe[src*="doubleclick"], iframe[src*="ads"]';
+      var styleId = 'lumisera-cosmetic-ad-block';
+      if (!document.getElementById(styleId)) {
+        var style = document.createElement('style');
+        style.id = styleId;
+        style.textContent = selectors + ' { display: none !important; visibility: hidden !important; }';
+        (document.head || document.documentElement).appendChild(style);
+        function inspect(node) {
+          if (!node || node.nodeType !== 1) return 0;
+          var count = 0;
+          if (node.matches(selectors) && !node.hasAttribute('data-lumisera-blocked')) {
+            node.setAttribute('data-lumisera-blocked', 'true');
+            count++;
+          }
+          node.querySelectorAll && node.querySelectorAll(selectors).forEach(function (item) {
+            if (!item.hasAttribute('data-lumisera-blocked')) {
+              item.setAttribute('data-lumisera-blocked', 'true');
+              count++;
+            }
+          });
+          if (count && window.LumiseraGrabber && window.LumiseraGrabber.reportBlocked) {
+            window.LumiseraGrabber.reportBlocked(count);
+          }
+        }
+        inspect(document.documentElement);
+        window.__lumiseraCosmeticObserver = new MutationObserver(function (records) {
+          records.forEach(function (record) {
+            if (record.type === 'attributes') inspect(record.target);
+            record.addedNodes.forEach(inspect);
+          });
+        });
+        window.__lumiseraCosmeticObserver.observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['class', 'id', 'src']
+        });
+      }
+    })();
+""".trimIndent()
+
+private const val REMOVE_COSMETIC_AD_BLOCK_SCRIPT =
+    "(function () { " +
+        "document.getElementById('lumisera-cosmetic-ad-block')?.remove(); " +
+        "window.__lumiseraCosmeticObserver?.disconnect(); " +
+        "delete window.__lumiseraCosmeticObserver; " +
+        "document.querySelectorAll('[data-lumisera-blocked]').forEach(function (node) { " +
+        "node.removeAttribute('data-lumisera-blocked'); }); })();"
+
+private class LumiseraGrabberBridge(
+    private val onMediaFound: (String, String?) -> Unit,
+    private val onCosmeticBlocks: (Int) -> Unit
+) {
+    @JavascriptInterface
+    fun capture(url: String?, mimeType: String?) {
+        url?.takeIf(String::isNotBlank)?.let { onMediaFound(it, mimeType) }
+    }
+
+    @JavascriptInterface
+    fun reportBlocked(count: Int) {
+        if (count > 0) onCosmeticBlocks(count)
+    }
+}
 
 private class BrowserSession(homepage: String) {
     var homepageUrl by mutableStateOf(homepage)
@@ -1296,14 +1716,26 @@ private class BrowserTab(val id: Long, homepage: String) {
     var progress by mutableIntStateOf(100)
     var desktopMode by mutableStateOf(false)
     var forceDark by mutableStateOf(false)
+    var blockedCount by mutableIntStateOf(0)
+    var loadError by mutableStateOf<String?>(null)
     val detectedMedia = mutableStateListOf<DetectedMedia>()
 
-    fun addMedia(url: String, userAgent: String?, referer: String?) {
-        if (detectedMedia.none { it.url == url }) detectedMedia.add(DetectedMedia(url, userAgent, referer))
+    fun addMedia(url: String, userAgent: String?, referer: String?, mimeType: String? = null) {
+        val existingIndex = detectedMedia.indexOfFirst { it.url == url }
+        if (existingIndex < 0) {
+            detectedMedia.add(DetectedMedia(url, userAgent, referer, mimeType))
+        } else if (detectedMedia[existingIndex].mimeType == null && mimeType != null) {
+            detectedMedia[existingIndex] = detectedMedia[existingIndex].copy(mimeType = mimeType)
+        }
     }
 }
 
-private data class DetectedMedia(val url: String, val userAgent: String?, val referer: String?)
+private data class DetectedMedia(
+    val url: String,
+    val userAgent: String?,
+    val referer: String?,
+    val mimeType: String? = null
+)
 private data class DownloadQuality(
     val label: String,
     val url: String,
@@ -1434,7 +1866,7 @@ private fun BrowserAction(
         Icon(
             icon,
             contentDescription = description,
-            tint = if (enabled) Color.White else Color.White.copy(alpha = 0.35f)
+            tint = if (enabled) InkPrimary else InkPrimary.copy(alpha = 0.35f)
         )
     }
 }
@@ -1547,7 +1979,7 @@ private fun SettingsScreen(
                 IconButton(onClick = { showPermissions = false }) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back to settings")
                 }
-                Text("Permissions", style = MaterialTheme.typography.headlineMedium, color = Color.White)
+                Text("Permissions", style = MaterialTheme.typography.headlineMedium, color = InkPrimary)
             }
             SettingsSection("Access") {
                 PermissionStatusCard(
@@ -1557,7 +1989,7 @@ private fun SettingsScreen(
                 ) { directoryPicker.launch(initialDownloadTree) }
                 Text(
                     "Storage uses Android's scoped Downloads access; broad all-files access is not required.",
-                    color = Color.White.copy(alpha = 0.72f),
+                    color = InkPrimary.copy(alpha = 0.72f),
                     style = MaterialTheme.typography.bodySmall
                 )
                 PermissionStatusCard(
@@ -1600,29 +2032,90 @@ private fun SettingsScreen(
                     )
                 }
             }
-            message?.let { Text(it, color = Color(0xFFFFB4AB)) }
+            message?.let { Text(it, color = Color(0xFFB91C1C)) }
         }
     } else {
     Column(
         modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Text("Settings", style = MaterialTheme.typography.headlineMedium, color = Color.White)
+        Text("Settings", style = MaterialTheme.typography.headlineMedium, color = InkPrimary)
         GlassTextField(settingsSearch, { settingsSearch = it }, "Search settings...")
+        if (settingsSearch.matchesSettingsFilter("browser privacy search engine ad block ublock filter cache history")) {
+            SettingsSection(
+                "Browser & uBlock Shield",
+                summary = "${settings.searchEngine.label} · Shield ${if (settings.adBlockEnabled) "on" else "off"}",
+                initiallyExpanded = true
+            ) {
+                Text("Default search engine", color = InkPrimary)
+                Box {
+                    GlassButton(settings.searchEngine.label) { showSearchEngines = true }
+                    DropdownMenu(
+                        expanded = showSearchEngines,
+                        onDismissRequest = { showSearchEngines = false }
+                    ) {
+                        SearchEngine.entries.forEach { engine ->
+                            DropdownMenuItem(
+                                text = { Text(engine.label) },
+                                onClick = {
+                                    if (settings.searchEngine != engine) {
+                                        update(settings.copy(searchEngine = engine))
+                                        onSearchEngineChanged(engine.homepageUrl)
+                                    }
+                                    showSearchEngines = false
+                                }
+                            )
+                        }
+                    }
+                }
+                SettingsToggle("Block ads and trackers", settings.adBlockEnabled) {
+                    update(settings.copy(adBlockEnabled = it))
+                }
+                Text(
+                    "$filterCount active domain rules · Last updated: $lastUpdatedText",
+                    color = InkSecondary,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                GlassButton(if (updatingFilters) "Updating uBlock filters…" else "Update uBlock Origin Filters") {
+                    if (!updatingFilters) {
+                        scope.launch {
+                            updatingFilters = true
+                            try {
+                                filterCount = withContext(Dispatchers.IO) { HostBlocklist.update(context) }
+                                lastFilterUpdate = HostBlocklist.lastUpdated(context)
+                                message = "Filter update complete: $filterCount active domain rules."
+                            } catch (error: Exception) {
+                                message = "Filter update failed: ${error.message ?: "Network or file error"}"
+                            } finally {
+                                updatingFilters = false
+                            }
+                        }
+                    }
+                }
+                GlassButton("Clear cache and history") {
+                    try {
+                        onClearBrowserData()
+                        message = "Browser cache and history cleared."
+                    } catch (error: Exception) {
+                        message = "Unable to clear browser data: ${error.message ?: "Unknown error"}"
+                    }
+                }
+            }
+        }
         if (settingsSearch.matchesSettingsFilter(
                 "download storage save path location folder concurrent connections speed limit duplicate overwrite skip missing tasks auto speed up reassignment size modification time"
             )
         ) {
-        SettingsSection("Download & Storage") {
-            Text("Download location", color = Color.White)
+        SettingsSection("Download & Storage", summary = settings.saveDirectory) {
+            Text("Download location", color = InkPrimary)
             Text(
                 "/storage/emulated/0/${settings.saveDirectory}",
-                color = Color.White.copy(alpha = 0.78f),
+                color = InkPrimary.copy(alpha = 0.78f),
                 style = MaterialTheme.typography.bodySmall
             )
             Text(
                 "Choose a folder inside Android's Download collection.",
-                color = Color.White.copy(alpha = 0.68f),
+                color = InkPrimary.copy(alpha = 0.68f),
                 style = MaterialTheme.typography.bodySmall
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1673,7 +2166,7 @@ private fun SettingsScreen(
             }
             Text(
                 "Starts with one byte-range connection and adds workers when the server responds quickly, up to the connection limit.",
-                color = Color.White.copy(alpha = 0.68f),
+                color = InkPrimary.copy(alpha = 0.68f),
                 style = MaterialTheme.typography.bodySmall
             )
             SettingsSelector(
@@ -1695,92 +2188,33 @@ private fun SettingsScreen(
         }
         }
 
-        if (settingsSearch.matchesSettingsFilter("network engine wi-fi http tls work stealing bittorrent")) {
-        SettingsSection("Network & Engine") {
-            SettingsToggle("Wi-Fi only", settings.wifiOnly) {
-                update(settings.copy(wifiOnly = it))
-            }
-            EngineStatusRow("HTTP/2 & TLS", "TLS 1.2–1.3 verified · HTTP/2 where supported")
-            EngineStatusRow("Work-stealing engine", "Tokio multi-thread scheduler · active")
-            EngineStatusRow("BitTorrent engine", "Available for magnet and .torrent tasks")
-        }
-        }
-
-        if (settingsSearch.matchesSettingsFilter("browser privacy search engine ad block ublock filter cache history")) {
-        SettingsSection("Browser & uBlock Shield") {
-            Text("Default search engine", color = Color.White)
-            Box {
-                GlassButton(settings.searchEngine.label) { showSearchEngines = true }
-                DropdownMenu(
-                    expanded = showSearchEngines,
-                    onDismissRequest = { showSearchEngines = false }
-                ) {
-                    SearchEngine.entries.forEach { engine ->
-                        DropdownMenuItem(
-                            text = { Text(engine.label) },
-                            onClick = {
-                                if (settings.searchEngine != engine) {
-                                    update(settings.copy(searchEngine = engine))
-                                    onSearchEngineChanged(engine.homepageUrl)
-                                }
-                                showSearchEngines = false
-                            }
-                        )
-                    }
-                }
-            }
-            SettingsToggle("Block ads and trackers", settings.adBlockEnabled) {
-                update(settings.copy(adBlockEnabled = it))
-            }
-            Text(
-                "$filterCount active domain rules · Last updated: $lastUpdatedText",
-                color = Color.White.copy(alpha = 0.78f),
-                style = MaterialTheme.typography.bodySmall
-            )
-            GlassButton(if (updatingFilters) "Updating uBlock filters…" else "Update uBlock Origin Filters") {
-                if (!updatingFilters) {
-                    scope.launch {
-                        updatingFilters = true
-                        try {
-                            filterCount = withContext(Dispatchers.IO) { HostBlocklist.update(context) }
-                            lastFilterUpdate = HostBlocklist.lastUpdated(context)
-                            message = "Filter update complete: $filterCount active domain rules."
-                        } catch (error: Exception) {
-                            message = "Filter update failed: ${error.message ?: "Network or file error"}"
-                        } finally {
-                            updatingFilters = false
-                        }
-                    }
-                }
-            }
-            GlassButton("Clear cache and history") {
-                try {
-                    onClearBrowserData()
-                    message = "Browser cache and history cleared."
-                } catch (error: Exception) {
-                    message = "Unable to clear browser data: ${error.message ?: "Unknown error"}"
-                }
-            }
-        }
-        }
-
         if (settingsSearch.matchesSettingsFilter("download plugins mediafire google drive github huggingface hls dash stream resolution bittorrent p2p dht tracker internet archive")) {
             DownloadPluginsSection(settings, settingsSearch, ::update)
         }
 
         if (settingsSearch.matchesSettingsFilter("permissions diagnostics storage notifications battery")) {
-            SettingsSection("Permissions") {
+            SettingsSection("Permissions", summary = "Review access") {
                 Text(
                     "Review the access Lumisera uses for downloads and notifications.",
-                    color = Color.White.copy(alpha = 0.72f)
+                    color = InkPrimary.copy(alpha = 0.72f)
                 )
                 GlassButton("Manage permissions") {
                     showPermissions = true
                     permissionRefresh++
                 }
             }
+            if (settingsSearch.matchesSettingsFilter("network engine wi-fi http tls work stealing bittorrent")) {
+                SettingsSection("Network & Engine", summary = "Network and engine status") {
+                    SettingsToggle("Wi-Fi only", settings.wifiOnly) {
+                        update(settings.copy(wifiOnly = it))
+                    }
+                    EngineStatusRow("HTTP/2 & TLS", "TLS 1.2–1.3 verified · HTTP/2 where supported")
+                    EngineStatusRow("Work-stealing engine", "Tokio multi-thread scheduler · active")
+                    EngineStatusRow("BitTorrent engine", "Available for magnet and .torrent tasks")
+                }
+            }
         }
-        message?.let { Text(it, color = Color(0xFFFFB4AB)) }
+        message?.let { Text(it, color = Color(0xFFB91C1C)) }
     }
     }
 }
@@ -1820,7 +2254,15 @@ private fun DownloadPluginsSection(
     update: (DownloadSettings) -> Unit
 ) {
     var showResolutions by remember { mutableStateOf(false) }
-    SettingsSection("Download Plugins") {
+    val enabledPlugins = listOf(
+        settings.mediaFireResolverEnabled,
+        settings.googleDriveResolverEnabled,
+        settings.githubHuggingFaceAcceleratorEnabled,
+        settings.hlsDashPluginEnabled,
+        settings.torrentP2pPluginEnabled,
+        settings.internetArchivePluginEnabled
+    ).count { it }
+    SettingsSection("Download Plugins", summary = "$enabledPlugins active") {
         var visibleCount = 0
         if (searchQuery.matchesPluginFilter(
                 "MediaFire Direct Resolver",
@@ -1931,7 +2373,7 @@ private fun DownloadPluginsSection(
             settings.internetArchivePluginEnabled
         ) { update(settings.copy(internetArchivePluginEnabled = it)) }
         }
-        if (visibleCount == 0) Text("No download plugins match this search.", color = Color.White.copy(alpha = 0.72f))
+        if (visibleCount == 0) Text("No download plugins match this search.", color = InkPrimary.copy(alpha = 0.72f))
     }
 }
 
@@ -1944,14 +2386,14 @@ private fun PluginToggle(
     onCheckedChange: (Boolean) -> Unit
 ) {
     Column(
-        Modifier.fillMaxWidth().glassPanel(RoundedCornerShape(14.dp), 0.72f).padding(10.dp),
+        Modifier.fillMaxWidth().glassPanel(RoundedCornerShape(16.dp)).padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(title, color = Color.White, modifier = Modifier.weight(1f))
+            Text(title, color = InkPrimary, modifier = Modifier.weight(1f))
             Text(
                 if (!active) "INACTIVE" else if (enabled) "ON" else "OFF",
-                color = if (enabled && active) Color(0xFFA5B4FC) else Color.White.copy(alpha = 0.6f),
+                color = if (enabled && active) AccentBright else InkPrimary.copy(alpha = 0.6f),
                 style = MaterialTheme.typography.labelSmall,
                 modifier = Modifier.padding(end = 8.dp)
             )
@@ -1961,36 +2403,82 @@ private fun PluginToggle(
                 enabled = active,
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = Color.White,
-                    checkedTrackColor = Color(0xFF8B9EFF),
+                    checkedTrackColor = Accent,
                     uncheckedThumbColor = Color.White.copy(alpha = 0.80f),
-                    uncheckedTrackColor = Color.White.copy(alpha = 0.24f)
+                    uncheckedTrackColor = InkPrimary.copy(alpha = 0.24f)
                 )
             )
         }
-        Text(description, color = Color.White.copy(alpha = 0.72f), style = MaterialTheme.typography.bodySmall)
+        Text(description, color = InkPrimary.copy(alpha = 0.72f), style = MaterialTheme.typography.bodySmall)
     }
 }
 
 @Composable
-private fun SettingsSection(title: String, content: @Composable ColumnScope.() -> Unit) {
+private fun SettingsSection(
+    title: String,
+    summary: String? = null,
+    initiallyExpanded: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    var expanded by remember(title) { mutableStateOf(initiallyExpanded) }
+    val icon = when {
+        title.contains("Browser", ignoreCase = true) -> Icons.Rounded.Security
+        title.contains("Download", ignoreCase = true) -> Icons.Rounded.Download
+        title.contains("Network", ignoreCase = true) -> Icons.Rounded.Language
+        else -> Icons.Rounded.Settings
+    }
     Column(
-        Modifier.fillMaxWidth().glassPanel().padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-        content = {
-            Text(title, style = MaterialTheme.typography.titleMedium, color = Color(0xFFA5B4FC))
-            content()
+        Modifier.fillMaxWidth()
+            .glassPanel()
+            .animateContentSize(
+                animationSpec = spring(
+                    dampingRatio = 0.82f,
+                    stiffness = 360f
+                )
+            )
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth().clickable { expanded = !expanded },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(icon, contentDescription = null, tint = Accent, modifier = Modifier.size(20.dp))
+            Text(
+                title,
+                style = MaterialTheme.typography.titleMedium,
+                color = InkPrimary,
+                modifier = Modifier.weight(1f).padding(start = 8.dp)
+            )
+            summary?.let {
+                Text(
+                    it,
+                    color = Accent,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .background(AccentBright.copy(alpha = 0.12f), CircleShape)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+            Icon(
+                if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                tint = InkSecondary
+            )
         }
-    )
+        if (expanded) content()
+    }
 }
 
 @Composable
 private fun EngineStatusRow(title: String, status: String) {
     Column(
-        Modifier.fillMaxWidth().glassPanel(RoundedCornerShape(14.dp), 0.72f).padding(10.dp),
+        Modifier.fillMaxWidth().glassPanel(RoundedCornerShape(16.dp)).padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        Text(title, color = Color.White)
-        Text(status, style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.72f))
+        Text(title, color = InkPrimary)
+        Text(status, style = MaterialTheme.typography.bodySmall, color = InkPrimary.copy(alpha = 0.72f))
     }
 }
 
@@ -2021,11 +2509,11 @@ private fun SettingsSelector(
 @Composable
 private fun PermissionStatusCard(title: String, status: String, action: String, onClick: () -> Unit) {
     Column(
-        Modifier.fillMaxWidth().glassPanel(RoundedCornerShape(14.dp), 0.72f).padding(10.dp),
+        Modifier.fillMaxWidth().glassPanel(RoundedCornerShape(16.dp)).padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Text(title, color = Color.White)
-        Text(status, style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.72f))
+        Text(title, color = InkPrimary)
+        Text(status, style = MaterialTheme.typography.bodySmall, color = InkPrimary.copy(alpha = 0.72f))
         GlassButton(action, onClick)
     }
 }
@@ -2040,7 +2528,7 @@ private fun SettingsSlider(
     onValueChange: (Float) -> Unit
 ) {
     Column(Modifier.fillMaxWidth()) {
-        Text(title, color = Color.White)
+        Text(title, color = InkPrimary)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Slider(
                 value,
@@ -2049,14 +2537,14 @@ private fun SettingsSlider(
                 steps = steps,
                 modifier = Modifier.weight(1f),
                 colors = SliderDefaults.colors(
-                    thumbColor = Color(0xFFA5B4FC),
-                    activeTrackColor = Color(0xFF8B9EFF),
-                    inactiveTrackColor = Color.White.copy(alpha = 0.24f),
+                    thumbColor = AccentBright,
+                    activeTrackColor = Accent,
+                    inactiveTrackColor = InkPrimary.copy(alpha = 0.24f),
                     activeTickColor = Color.White,
                     inactiveTickColor = Color.White.copy(alpha = 0.30f)
                 )
             )
-            Text(valueText, color = Color.White, modifier = Modifier.padding(start = 8.dp))
+            Text(valueText, color = InkPrimary, modifier = Modifier.padding(start = 8.dp))
         }
     }
 }
@@ -2067,15 +2555,15 @@ private fun SettingsToggle(title: String, checked: Boolean, onCheckedChange: (Bo
         Modifier.fillMaxWidth().padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(title, color = Color.White, modifier = Modifier.weight(1f))
+        Text(title, color = InkPrimary, modifier = Modifier.weight(1f))
         Switch(
             checked,
             onCheckedChange,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
-                checkedTrackColor = Color(0xFF8B9EFF),
+                checkedTrackColor = Accent,
                 uncheckedThumbColor = Color.White.copy(alpha = 0.80f),
-                uncheckedTrackColor = Color.White.copy(alpha = 0.24f)
+                uncheckedTrackColor = InkPrimary.copy(alpha = 0.24f)
             )
         )
     }
@@ -2128,7 +2616,7 @@ private fun SearchScreen(modifier: Modifier = Modifier) {
         modifier.fillMaxSize().statusBarsPadding().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Search", style = MaterialTheme.typography.headlineMedium, color = Color.White)
+        Text("Search", style = MaterialTheme.typography.headlineMedium, color = InkPrimary)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             GlassButton(if (searchType == "Torrents") "✓ Public torrents" else "Public torrents") {
                 searchType = "Torrents"
@@ -2155,12 +2643,12 @@ private fun SearchScreen(modifier: Modifier = Modifier) {
                         Modifier.fillMaxWidth().glassPanel().padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(result.title, style = MaterialTheme.typography.titleMedium, color = Color.White)
+                        Text(result.title, style = MaterialTheme.typography.titleMedium, color = InkPrimary)
                         Text(
                             "Internet Archive · ${result.sizeBytes?.let(::formatBytes) ?: "Size unavailable"} · " +
                                 if (result.seeders == null) "Live seed counts unavailable" else
                                     "${result.seeders} seeders · ${result.leechers ?: 0u} leechers",
-                            color = Color.White.copy(alpha = 0.78f)
+                            color = InkPrimary.copy(alpha = 0.78f)
                         )
                         GlassButton("Download torrent") {
                             try {
@@ -2177,10 +2665,10 @@ private fun SearchScreen(modifier: Modifier = Modifier) {
                         Modifier.fillMaxWidth().glassPanel().padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(result.title, style = MaterialTheme.typography.titleMedium, color = Color.White)
+                        Text(result.title, style = MaterialTheme.typography.titleMedium, color = InkPrimary)
                         Text(
                             "${result.language} · ${result.release} · ${result.fileName}",
-                            color = Color.White.copy(alpha = 0.78f)
+                            color = InkPrimary.copy(alpha = 0.78f)
                         )
                         GlassButton("Download subtitle") {
                             try {
@@ -2228,13 +2716,13 @@ private fun GlassButton(label: String, onClick: () -> Unit) {
         onClick = onClick,
         shape = RoundedCornerShape(50),
         colors = ButtonDefaults.buttonColors(
-            containerColor = Color(0xFF8B9EFF).copy(alpha = 0.22f),
-            contentColor = Color.White
+            containerColor = Accent.copy(alpha = 0.22f),
+            contentColor = InkPrimary
         ),
         border = androidx.compose.foundation.BorderStroke(
             1.dp,
             Brush.verticalGradient(
-                listOf(Color.White.copy(alpha = 0.35f), Color.White.copy(alpha = 0.08f))
+                listOf(Color.White.copy(alpha = 0.85f), Color.White.copy(alpha = 0.30f))
             )
         )
     ) {

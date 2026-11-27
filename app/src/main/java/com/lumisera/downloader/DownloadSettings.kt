@@ -15,7 +15,7 @@ data class DownloadSettings(
     val preserveModificationTime: Boolean = false,
     val wifiOnly: Boolean = false,
     val adBlockEnabled: Boolean = true,
-    val searchEngine: SearchEngine = SearchEngine.GOOGLE,
+    val searchEngine: SearchEngine = SearchEngine.BING,
     val mediaFireResolverEnabled: Boolean = true,
     val googleDriveResolverEnabled: Boolean = true,
     val githubHuggingFaceAcceleratorEnabled: Boolean = true,
@@ -70,7 +70,7 @@ object DownloadSettingsStore {
 
     fun read(context: Context): DownloadSettings {
         val preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val rawEngine = preferences.getString("searchEngine", SearchEngine.GOOGLE.name)
+        val rawEngine = preferences.getString("searchEngine", SearchEngine.BING.name)
         return DownloadSettings(
             saveDirectory = preferences.getString("saveDirectory", "Download/Lumisera")
                 ?: "Download/Lumisera",
@@ -91,7 +91,7 @@ object DownloadSettingsStore {
             preserveModificationTime = preferences.getBoolean("preserveModificationTime", false),
             wifiOnly = preferences.getBoolean("wifiOnly", false),
             adBlockEnabled = preferences.getBoolean("adBlockEnabled", true),
-            searchEngine = SearchEngine.entries.firstOrNull { it.name == rawEngine } ?: SearchEngine.GOOGLE,
+            searchEngine = SearchEngine.entries.firstOrNull { it.name == rawEngine } ?: SearchEngine.BING,
             mediaFireResolverEnabled = preferences.getBoolean("mediaFireResolverEnabled", true),
             googleDriveResolverEnabled = preferences.getBoolean("googleDriveResolverEnabled", true),
             githubHuggingFaceAcceleratorEnabled = preferences.getBoolean("githubHuggingFaceAcceleratorEnabled", true),
