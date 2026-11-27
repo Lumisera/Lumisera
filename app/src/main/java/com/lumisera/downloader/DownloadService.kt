@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -48,6 +49,7 @@ class DownloadService : Service() {
     private val activeJobs = AtomicInteger()
     private val runningJobs = AtomicInteger()
     private val jobs = ConcurrentHashMap<String, Job>()
+    private val pausedQueueGates = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
@@ -77,12 +79,18 @@ class DownloadService : Service() {
         val id = intent?.getStringExtra(EXTRA_ID)
         when (action) {
             ACTION_PAUSE -> {
-                if (!id.isNullOrBlank() && pauseDownload(id)) updateState(id, "Paused")
+                if (!id.isNullOrBlank()) {
+                    if (pausedQueueGates.containsKey(id) || pauseDownload(id)) updateState(id, "Paused")
+                }
                 return START_STICKY
             }
             ACTION_RESUME -> {
                 if (id.isNullOrBlank()) return START_NOT_STICKY
-                if (resumeDownload(id)) {
+                val queueGate = pausedQueueGates.remove(id)
+                if (queueGate != null) {
+                    updateState(id, "Queued")
+                    queueGate.complete(Unit)
+                } else if (resumeDownload(id)) {
                     updateState(id, "Downloading")
                 } else {
                     val record = DownloadHistory.all(this).firstOrNull { it.id == id }
@@ -102,6 +110,7 @@ class DownloadService : Service() {
             }
             ACTION_CANCEL -> {
                 if (id.isNullOrBlank()) return START_NOT_STICKY
+                pausedQueueGates.remove(id)?.complete(Unit)
                 val stoppedNatively = cancelDownload(id)
                 if (!stoppedNatively) jobs[id]?.cancel()
                 updateState(id, "Cancelled")
@@ -140,17 +149,29 @@ class DownloadService : Service() {
         val torrentFile = downloadIntent.getStringExtra(EXTRA_TORRENT_FILE)
         val dashRepresentationId = downloadIntent.getStringExtra(EXTRA_DASH_REPRESENTATION_ID)
         val threads = downloadIntent.getIntExtra(EXTRA_THREADS, 8).coerceIn(1, 64)
+        val categoryId = downloadIntent.getStringExtra(EXTRA_CATEGORY_ID)
+        val initialQueueGate = if (downloadIntent.getBooleanExtra(EXTRA_START_PAUSED, false)) {
+            CompletableDeferred<Unit>().also { pausedQueueGates[id] = it }
+        } else null
         val job = serviceScope.launch(start = CoroutineStart.LAZY) {
             var acquiredSlot = false
             try {
                 val settings = DownloadSettingsStore.read(this@DownloadService)
+                val wifiOnly = if (downloadIntent.hasExtra(EXTRA_WIFI_ONLY)) {
+                    downloadIntent.getBooleanExtra(EXTRA_WIFI_ONLY, false)
+                } else settings.wifiOnly
                 DownloadHistory.put(
                     this@DownloadService,
-                    DownloadRecord(id, title, url, "Queued", null, System.currentTimeMillis(), null)
+                    DownloadRecord(
+                        id, title, url, if (initialQueueGate == null) "Queued" else "Paused",
+                        null, System.currentTimeMillis(), null
+                    )
                 )
+                initialQueueGate?.await()
+                pausedQueueGates.remove(id, initialQueueGate)
                 awaitSlot(settings.maxConcurrent)
                 acquiredSlot = true
-                if (settings.wifiOnly) awaitWifi()
+                if (wifiOnly) awaitWifi()
                 DownloadHistory.put(
                     this@DownloadService,
                     DownloadRecord(id, title, url, "Downloading", null, System.currentTimeMillis(), null)
@@ -165,7 +186,8 @@ class DownloadService : Service() {
                     cookie,
                     threads,
                     dashRepresentationId,
-                    settings
+                    settings,
+                    categoryId
                 )
                 DownloadHistory.put(
                     this@DownloadService,
@@ -275,7 +297,8 @@ class DownloadService : Service() {
         cookie: String?,
         threads: Int,
         dashRepresentationId: String?,
-        settings: DownloadSettings
+        settings: DownloadSettings,
+        categoryId: String?
     ): Uri? {
         val workDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
             ?: throw IOException("App download storage is unavailable")
@@ -370,7 +393,11 @@ class DownloadService : Service() {
         val extension = source.extension.lowercase()
         val mime = if (isHls) "video/mp2t" else if (isDash) "video/mp4" else
             MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
-        val uri = publishFile(source, safeName, settings.saveDirectory, mime, settings)
+        val category = categoryId?.let { id -> settings.categoryRules.firstOrNull { it.id == id } }
+            ?: if (settings.enableCategories) categoryForFileName(safeName, settings.categoryRules) else null
+        val relativePath = category?.let { appendCategoryPath(settings.saveDirectory, it.subfolder) }
+            ?: settings.saveDirectory
+        val uri = publishFile(source, safeName, relativePath, mime, settings)
         source.delete()
         File("$path.part").delete()
         source.parentFile?.delete()
@@ -399,7 +426,12 @@ class DownloadService : Service() {
             val relative = canonicalRoot.toPath().relativize(canonicalFile.toPath())
                 .map { sanitizeFileName(it.toString()) }
             val nestedDirectory = relative.dropLast(1).joinToString("/")
-            val relativePath = listOf(settings.saveDirectory, sanitizeFileName(canonicalRoot.name), nestedDirectory)
+            val category = if (settings.enableCategories) {
+                categoryForFileName(canonicalRoot.name, settings.categoryRules)
+            } else null
+            val categoryPath = category?.let { appendCategoryPath(settings.saveDirectory, it.subfolder) }
+                ?: settings.saveDirectory
+            val relativePath = listOf(categoryPath, sanitizeFileName(canonicalRoot.name), nestedDirectory)
                 .filter(String::isNotBlank)
                 .joinToString("/")
             val mime = MimeTypeMap.getSingleton()
@@ -514,6 +546,14 @@ class DownloadService : Service() {
         }
     }
 
+    private fun appendCategoryPath(basePath: String, subfolder: String): String {
+        val safeSegments = subfolder.split('/').filter(String::isNotBlank)
+        if (safeSegments.isEmpty() || safeSegments.any { it == "." || it == ".." }) {
+            return basePath
+        }
+        return (listOf(basePath) + safeSegments.map(::sanitizeFileName)).joinToString("/")
+    }
+
     private fun notification(message: String): Notification {
         val pending = PendingIntent.getActivity(
             this,
@@ -557,6 +597,9 @@ class DownloadService : Service() {
         private const val EXTRA_REFERER = "referer"
         private const val EXTRA_COOKIE = "cookie"
         private const val EXTRA_THREADS = "threads"
+        private const val EXTRA_CATEGORY_ID = "category_id"
+        private const val EXTRA_START_PAUSED = "start_paused"
+        private const val EXTRA_WIFI_ONLY = "wifi_only"
         private const val EXTRA_TORRENT_FILE = "torrent_file"
         private const val EXTRA_DASH_REPRESENTATION_ID = "dash_representation_id"
         private val PUBLISH_LOCK = Any()
@@ -570,7 +613,10 @@ class DownloadService : Service() {
             cookie: String? = null,
             id: String = UUID.randomUUID().toString(),
             title: String? = null,
-            dashRepresentationId: String? = null
+            dashRepresentationId: String? = null,
+            categoryId: String? = null,
+            startPaused: Boolean = false,
+            wifiOnly: Boolean? = null
         ) {
             val parsed = Uri.parse(url)
             require(parsed.scheme in setOf("http", "https", "magnet")) {
@@ -581,7 +627,7 @@ class DownloadService : Service() {
                 ?: "download-${System.currentTimeMillis()}"
             startDownload(
                 context, url, null, name, userAgent, referer, cookie, threads, id,
-                dashRepresentationId
+                dashRepresentationId, categoryId, startPaused, wifiOnly
             )
         }
 
@@ -617,7 +663,10 @@ class DownloadService : Service() {
             cookie: String?,
             threads: Int,
             id: String,
-            dashRepresentationId: String? = null
+            dashRepresentationId: String? = null,
+            categoryId: String? = null,
+            startPaused: Boolean = false,
+            wifiOnly: Boolean? = null
         ) {
             val intent = Intent(context, DownloadService::class.java)
                 .setAction(ACTION_DOWNLOAD)
@@ -630,6 +679,9 @@ class DownloadService : Service() {
                 .putExtra(EXTRA_TORRENT_FILE, torrentFile)
                 .putExtra(EXTRA_THREADS, threads)
                 .putExtra(EXTRA_DASH_REPRESENTATION_ID, dashRepresentationId)
+                .putExtra(EXTRA_CATEGORY_ID, categoryId)
+                .putExtra(EXTRA_START_PAUSED, startPaused)
+                .apply { wifiOnly?.let { putExtra(EXTRA_WIFI_ONLY, it) } }
             androidx.core.content.ContextCompat.startForegroundService(context, intent)
         }
     }

@@ -21,6 +21,16 @@ private val LumiseraTypography = androidx.compose.material3.Typography(
         fontWeight = FontWeight.Normal,
         fontSize = 57.sp
     ),
+    displayMedium = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 45.sp
+    ),
+    displaySmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 36.sp
+    ),
     headlineLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Bold,
@@ -31,6 +41,11 @@ private val LumiseraTypography = androidx.compose.material3.Typography(
         fontWeight = FontWeight.SemiBold,
         fontSize = 28.sp
     ),
+    headlineSmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 24.sp
+    ),
     titleLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
@@ -40,6 +55,11 @@ private val LumiseraTypography = androidx.compose.material3.Typography(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Medium,
         fontSize = 16.sp
+    ),
+    titleSmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Medium,
+        fontSize = 14.sp
     ),
     labelLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,

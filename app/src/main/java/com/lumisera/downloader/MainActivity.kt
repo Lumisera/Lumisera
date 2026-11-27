@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.PowerManager
+import android.os.StatFs
 import android.provider.Browser
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -46,6 +47,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -63,6 +65,8 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.lazy.LazyColumn
@@ -83,17 +87,28 @@ import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Brightness4
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.FindInPage
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Tab
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -137,6 +152,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -163,6 +179,7 @@ import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
 import com.lumisera.downloader.nativecore.getDownloadProgress
+import com.lumisera.downloader.nativecore.probeDownloadMetadata
 import com.lumisera.downloader.nativecore.listDashVariants
 import com.lumisera.downloader.nativecore.listHlsVariants
 import com.lumisera.downloader.nativecore.searchArchiveTorrents
@@ -223,6 +240,8 @@ internal data class ExternalDownloadRequest(
     val userAgent: String? = null,
     val referer: String? = null,
     val cookie: String? = null,
+    val title: String? = null,
+    val dashRepresentationId: String? = null,
     val requestId: Long = 0L
 )
 
@@ -326,6 +345,7 @@ private fun DownloadManagerApp(
 ) {
     val context = LocalContext.current
     var selected by remember { mutableStateOf(0) }
+    var mediaDownloadRequest by remember { mutableStateOf<ExternalDownloadRequest?>(null) }
     var indicatorPulse by remember { mutableStateOf(false) }
     var externalMessage by remember { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -365,34 +385,41 @@ private fun DownloadManagerApp(
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
-                    .height(80.dp)
-                    .clip(CircleShape)
+                    .navigationBarsPadding()
+                    .padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
+                    .height(76.dp)
+                    .shadow(10.dp, RoundedCornerShape(28.dp))
+                    .clip(RoundedCornerShape(28.dp))
                     .background(Color.White.copy(alpha = 0.92f))
                     .border(
                         androidx.compose.foundation.BorderStroke(
                             1.2.dp,
-                            Color(0xFF94A3B8).copy(alpha = 0.45f)
+                            Color.White.copy(alpha = 0.98f)
                         ),
-                        CircleShape
+                        RoundedCornerShape(28.dp)
                     )
             ) {
                 BoxWithConstraints(Modifier.matchParentSize()) {
                     val itemWidth = maxWidth / 4
                     val indicatorOffset by animateDpAsState(
-                        targetValue = itemWidth * selected + 4.dp,
-                        animationSpec = spring(dampingRatio = 0.72f, stiffness = 360f),
+                        targetValue = itemWidth * selected + if (indicatorPulse) 2.dp else 4.dp,
+                        animationSpec = spring(dampingRatio = 0.68f, stiffness = 340f),
                         label = "navigationIndicatorOffset"
+                    )
+                    val indicatorWidth by animateDpAsState(
+                        targetValue = itemWidth - 8.dp + if (indicatorPulse) 4.dp else 0.dp,
+                        animationSpec = spring(dampingRatio = 0.68f, stiffness = 340f),
+                        label = "navigationIndicatorWidth"
                     )
                     val indicatorScale by animateFloatAsState(
                         targetValue = if (indicatorPulse) 1.06f else 1f,
-                        animationSpec = spring(dampingRatio = 0.72f, stiffness = 360f),
+                        animationSpec = spring(dampingRatio = 0.68f, stiffness = 340f),
                         label = "navigationIndicatorScale"
                     )
                     Box(
                         Modifier
                             .offset(x = indicatorOffset, y = 12.dp)
-                            .width(itemWidth - 8.dp)
+                            .width(indicatorWidth)
                             .height(32.dp)
                             .graphicsLayer {
                                 scaleX = indicatorScale
@@ -452,27 +479,49 @@ private fun DownloadManagerApp(
             AnimatedContent(
                 targetState = selected,
                 transitionSpec = {
+                    val direction = if (targetState > initialState) -1 else 1
+                    val transitionSpring = spring<androidx.compose.ui.unit.IntOffset>(
+                        dampingRatio = 0.82f,
+                        stiffness = 360f
+                    )
                     (
                         slideInHorizontally(
-                            animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f),
-                            initialOffsetX = { it / 8 }
-                        ) + fadeIn(animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f))
+                            animationSpec = transitionSpring,
+                            initialOffsetX = { it * direction / 8 }
+                        ) + fadeIn(animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f)) +
+                            scaleIn(
+                                initialScale = 0.98f,
+                                animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f)
+                            )
                     ) togetherWith (
                         slideOutHorizontally(
-                            animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f),
-                            targetOffsetX = { -it / 8 }
-                        ) + fadeOut(animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f))
+                            animationSpec = transitionSpring,
+                            targetOffsetX = { -it * direction / 8 }
+                        ) + fadeOut(animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f)) +
+                            scaleOut(
+                                targetScale = 0.98f,
+                                animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f)
+                            )
                     )
                 },
                 label = "mainTabTransition"
             ) { tab ->
                 when (tab) {
                     0 -> DownloadsScreen(
-                        incomingDownload,
-                        onIncomingHandled,
+                        mediaDownloadRequest ?: incomingDownload,
+                        onIncomingHandled = {
+                            mediaDownloadRequest = null
+                            onIncomingHandled()
+                        },
                         onOpenBrowser = { selected = 1 }
                     )
-                    1 -> BrowserScreen(browserSession)
+                    1 -> BrowserScreen(
+                        browserSession,
+                        onDownloadRequested = { request ->
+                            mediaDownloadRequest = request
+                            selected = 0
+                        }
+                    )
                     2 -> SearchScreen()
                     else -> SettingsScreen(
                         onSearchEngineChanged = browserSession::updateHomepage,
@@ -500,8 +549,18 @@ private fun DownloadsScreen(
     var url by remember { mutableStateOf("") }
     var pendingTorrentUri by remember { mutableStateOf<Uri?>(null) }
     var requestHeaders by remember { mutableStateOf<ExternalDownloadRequest?>(null) }
-    val settings = remember { DownloadSettingsStore.read(context) }
+    var settings by remember { mutableStateOf(DownloadSettingsStore.read(context)) }
     var threadCount by remember { mutableFloatStateOf(settings.defaultThreads.toFloat()) }
+    var wifiOnly by remember { mutableStateOf(settings.wifiOnly) }
+    var saveAs by remember { mutableStateOf("") }
+    var selectedCategoryId by remember { mutableStateOf<String?>(null) }
+    var dialogBasePath by remember { mutableStateOf(settings.saveDirectory) }
+    var downloadProbe by remember { mutableStateOf<DownloadProbe?>(null) }
+    var probeLoading by remember { mutableStateOf(false) }
+    var headersExpanded by remember { mutableStateOf(false) }
+    var refererText by remember { mutableStateOf("") }
+    var userAgentText by remember { mutableStateOf("") }
+    var cookieText by remember { mutableStateOf("") }
     var records by remember { mutableStateOf(DownloadHistory.all(context)) }
     var category by remember { mutableStateOf("All") }
     var showAddDialog by remember { mutableStateOf(false) }
@@ -513,6 +572,13 @@ private fun DownloadsScreen(
             url = request.url ?: request.torrentUri?.toString().orEmpty()
             pendingTorrentUri = request.torrentUri
             requestHeaders = request
+            saveAs = request.title.orEmpty()
+            selectedCategoryId = null
+            dialogBasePath = settings.saveDirectory
+            wifiOnly = settings.wifiOnly
+            refererText = request.referer.orEmpty()
+            userAgentText = request.userAgent.orEmpty()
+            cookieText = request.cookie.orEmpty()
             showAddDialog = true
             onIncomingHandled()
         }
@@ -528,15 +594,50 @@ private fun DownloadsScreen(
             }
         }
     }
+    val categoryFolderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            val documentId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
+            dialogBasePath = documentId?.let(::downloadPathForDocumentId) ?: dialogBasePath
+        }
+    }
     fun downloadClipboardLink() {
         val link = clipboardLink ?: return
-        try {
-            DownloadService.enqueue(context, link, threads = threadCount.toInt())
-            clipboardLink = null
-            records = DownloadHistory.all(context)
-            Toast.makeText(context, "Download added", Toast.LENGTH_SHORT).show()
-        } catch (error: IllegalArgumentException) {
-            Toast.makeText(context, error.message ?: "Invalid clipboard link", Toast.LENGTH_LONG).show()
+        url = link
+        saveAs = ""
+        selectedCategoryId = null
+        requestHeaders = null
+        refererText = ""
+        userAgentText = ""
+        cookieText = ""
+        refererText = ""
+        userAgentText = ""
+        cookieText = ""
+        dialogBasePath = settings.saveDirectory
+        wifiOnly = settings.wifiOnly
+        showAddDialog = true
+        clipboardLink = null
+    }
+    LaunchedEffect(url, showAddDialog) {
+        if (showAddDialog && url.startsWith("http", ignoreCase = true)) {
+            probeLoading = true
+            downloadProbe = null
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    probeDownloadMetadata(
+                        url,
+                        userAgentText.ifBlank { null },
+                        refererText.ifBlank { null },
+                        cookieText.ifBlank { null }
+                    )
+                }
+            }.getOrNull()
+            downloadProbe = result?.let {
+                DownloadProbe(it.fileName, it.sizeBytes, it.supportsResume)
+            }
+            if (saveAs.isBlank()) saveAs = result?.fileName ?: DownloadSettingsStore.fileNameFromUrl(url).orEmpty()
+            probeLoading = false
         }
     }
     LaunchedEffect(context) {
@@ -557,20 +658,19 @@ private fun DownloadsScreen(
             kotlinx.coroutines.delay(1_000)
         }
     }
-    val categories = listOf("All", "Video", "Audio", "Archives", "Torrents", "Active", "Completed")
+    val categoryOrder = listOf("video", "audio", "archives", "programs", "documents", "images", "subtitles", "other")
+    val orderedRules = categoryOrder.mapNotNull { id -> settings.categoryRules.firstOrNull { it.id == id } } +
+        settings.categoryRules.filter { rule -> rule.id !in categoryOrder }
+    val categories = listOf("All" to "All") + orderedRules.map { it.id to it.name } +
+        listOf("Torrents" to "Torrents", "Active" to "Active", "Completed" to "Completed")
     val visibleRecords = records.filter { record ->
         when (category) {
             "Active" -> record.state == "Downloading" || record.state == "Queued" || record.state == "Paused"
             "Completed" -> record.state == "Completed"
-            "Video" -> record.url.substringBefore('?').substringAfterLast('.').lowercase() in
-                setOf("mp4", "mkv", "webm", "mov", "avi", "m3u8", "mpd")
-            "Audio" -> record.url.substringBefore('?').substringAfterLast('.').lowercase() in
-                setOf("mp3", "m4a", "aac", "flac", "ogg", "wav")
-            "Archives" -> record.url.substringBefore('?').substringAfterLast('.').lowercase() in
-                setOf("zip", "7z", "rar", "tar", "gz", "bz2")
             "Torrents" -> record.url.startsWith("magnet:", true) ||
                 record.url.substringBefore('?').endsWith(".torrent", true)
-            else -> true
+            "All" -> true
+            else -> categoryForFileName(record.title, settings.categoryRules)?.id == category
         }
     }
 
@@ -607,12 +707,12 @@ private fun DownloadsScreen(
                 GlassButton("Paste & Download from Clipboard", ::downloadClipboardLink)
             }
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(categories) { item ->
+                items(categories) { (id, label) ->
                     FilterChip(
                         modifier = Modifier.liquidPress(),
-                        selected = category == item,
-                        onClick = { category = item },
-                        label = { Text(item) },
+                        selected = category == id,
+                        onClick = { category = id },
+                        label = { Text(label) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = Accent.copy(alpha = 0.25f),
                             selectedLabelColor = InkPrimary,
@@ -620,7 +720,7 @@ private fun DownloadsScreen(
                         ),
                         border = FilterChipDefaults.filterChipBorder(
                             enabled = true,
-                            selected = category == item,
+                            selected = category == id,
                             borderColor = InkPrimary.copy(alpha = 0.18f),
                             selectedBorderColor = Accent.copy(alpha = 0.60f)
                         )
@@ -719,51 +819,196 @@ private fun DownloadsScreen(
     }
 
     FluidVisibility(showAddDialog, "addDownloadDialog") {
-        AlertDialog(
-            onDismissRequest = {
-                showAddDialog = false
-                pendingTorrentUri = null
-                requestHeaders = null
-            },
-            modifier = Modifier.animateContentSize(
-                animationSpec = spring(dampingRatio = 0.80f, stiffness = 350f)
-            ),
-            title = { Text(if (pendingTorrentUri != null) "Add torrent" else "Add download") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassTextField(
-                        url,
-                        {
-                            url = it
-                            if (it != pendingTorrentUri?.toString()) {
-                                pendingTorrentUri = null
-                                requestHeaders = null
-                            }
-                        },
-                        "HTTP(S) link or magnet"
-                    )
-                    clipboardLink?.let { link ->
-                        GlassButton("Paste & Download from Clipboard") {
-                            clipboardLink = link
-                            downloadClipboardLink()
-                            showAddDialog = false
+        val automaticCategory = if (settings.enableCategories) {
+            categoryForFileName(saveAs, settings.categoryRules)
+        } else null
+        val destinationCategory = selectedCategoryId?.let { id ->
+            settings.categoryRules.firstOrNull { it.id == id }
+        } ?: automaticCategory
+        val destinationPath = listOf(dialogBasePath, destinationCategory?.subfolder)
+            .filterNotNull().filter(String::isNotBlank).joinToString("/")
+        val freeBytes = runCatching {
+            StatFs(Environment.getExternalStorageDirectory().path).availableBytes
+        }.getOrNull()
+        val extension = saveAs.substringAfterLast('.', "").takeIf(String::isNotBlank)?.uppercase()
+
+        fun dismissDialog() {
+            showAddDialog = false
+            pendingTorrentUri = null
+            requestHeaders = null
+        }
+
+        fun enqueueFromDialog(startPaused: Boolean) {
+            try {
+                val torrentUri = pendingTorrentUri
+                if (torrentUri != null) {
+                    scope.launch {
+                        try {
+                            val torrent = withContext(Dispatchers.IO) { cacheTorrent(context, torrentUri) }
+                            DownloadService.enqueueTorrent(context, torrent.absolutePath)
+                            records = DownloadHistory.all(context)
+                            dismissDialog()
+                        } catch (error: Exception) {
+                            Toast.makeText(context, error.message ?: "Unable to add torrent", Toast.LENGTH_LONG).show()
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        GlassButton("Paste link") {
+                } else {
+                    DownloadService.enqueue(
+                        context,
+                        url.trim(),
+                        userAgent = userAgentText.ifBlank { null },
+                        threads = threadCount.toInt(),
+                        referer = refererText.ifBlank { null },
+                        cookie = cookieText.ifBlank { null },
+                        title = saveAs.trim().ifBlank { null },
+                        dashRepresentationId = requestHeaders?.dashRepresentationId,
+                        categoryId = selectedCategoryId,
+                        startPaused = startPaused,
+                        wifiOnly = wifiOnly
+                    )
+                    records = DownloadHistory.all(context)
+                    dismissDialog()
+                }
+            } catch (error: IllegalArgumentException) {
+                Toast.makeText(context, error.message ?: "Invalid URL", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        AlertDialog(
+            onDismissRequest = ::dismissDialog,
+            modifier = Modifier.animateContentSize(
+                animationSpec = spring(dampingRatio = 0.76f, stiffness = 380f)
+            ),
+            title = { Text(if (pendingTorrentUri != null) "Add torrent" else "Download File") },
+            text = {
+                Column(
+                    Modifier.heightIn(max = 600.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedTextField(
+                        value = url,
+                        onValueChange = {
+                            url = it
+                            pendingTorrentUri = null
+                            requestHeaders = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("URL") },
+                        minLines = 2,
+                        maxLines = 4
+                    )
+                    Row {
+                        IconButton(onClick = {
+                            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
+                                ClipData.newPlainText("Download URL", url)
+                            )
+                        }, enabled = url.isNotBlank()) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy URL")
+                        }
+                        IconButton(onClick = {
+                            context.startActivity(
+                                Intent.createChooser(
+                                    Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url),
+                                    "Share download URL"
+                                )
+                            )
+                        }, enabled = url.isNotBlank()) {
+                            Icon(Icons.Rounded.Share, contentDescription = "Share URL")
+                        }
+                        TextButton(onClick = {
                             val clipboard = context.getSystemService(ClipboardManager::class.java)
                             url = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
                                 ?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
                             pendingTorrentUri = null
                             requestHeaders = null
-                        }
-                        GlassButton("Choose .torrent") {
-                            showAddDialog = false
-                            pendingTorrentUri = null
-                            requestHeaders = null
+                            refererText = ""
+                            userAgentText = ""
+                            cookieText = ""
+                        }) { Text("Paste") }
+                        TextButton(onClick = {
+                            dismissDialog()
                             torrentPicker.launch("application/x-bittorrent")
+                        }) { Text("Choose torrent") }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = saveAs,
+                            onValueChange = { saveAs = it },
+                            modifier = Modifier.weight(1f),
+                            label = { Text("Save as") },
+                            singleLine = true
+                        )
+                        if (extension != null) {
+                            Text(
+                                extension,
+                                modifier = Modifier.padding(start = 8.dp).glassPanel(CircleShape)
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                color = Accent,
+                                style = MaterialTheme.typography.labelLarge
+                            )
                         }
                     }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (probeLoading) "Checking file…" else downloadProbe?.sizeBytes?.let(::formatExactBytes)
+                                ?: "Size unavailable",
+                            color = InkPrimary
+                        )
+                        val resume = downloadProbe?.supportsResume
+                        Text(
+                            "Resume: ${if (resume == true) "Yes" else if (resume == false) "No" else "Unknown"}",
+                            modifier = Modifier.glassPanel(CircleShape).padding(horizontal = 10.dp, vertical = 6.dp),
+                            color = if (resume == true) Color(0xFF047857) else Color(0xFFB45309),
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                    Text(
+                        "${freeBytes?.let(::formatExactBytes) ?: "Storage unavailable"} free on device",
+                        color = InkSecondary,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    TextButton(onClick = { headersExpanded = !headersExpanded }) {
+                        Text(if (headersExpanded) "Hide Referrer / Headers" else "Referrer / Headers")
+                        Icon(Icons.Rounded.ExpandMore, contentDescription = null)
+                    }
+                    if (headersExpanded) {
+                        OutlinedTextField(refererText, { refererText = it }, label = { Text("Referrer") }, singleLine = true)
+                        OutlinedTextField(userAgentText, { userAgentText = it }, label = { Text("User-Agent") }, singleLine = true)
+                        OutlinedTextField(cookieText, { cookieText = it }, label = { Text("Cookie") }, singleLine = true)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Destination", color = InkPrimary, modifier = Modifier.weight(1f))
+                        IconButton(onClick = {
+                            categoryFolderPicker.launch(
+                                DocumentsContract.buildTreeDocumentUri(
+                                    "com.android.externalstorage.documents", "primary:Download"
+                                )
+                            )
+                        }) { Icon(Icons.Rounded.FolderOpen, contentDescription = "Choose download folder") }
+                    }
+                    Text(
+                        "/storage/emulated/0/$destinationPath",
+                        color = Accent,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            FilterChip(
+                                selected = selectedCategoryId == null,
+                                onClick = { selectedCategoryId = null },
+                                label = { Text("Auto") }
+                            )
+                        }
+                        items(settings.categoryRules) { rule ->
+                            FilterChip(
+                                selected = selectedCategoryId == rule.id ||
+                                    (selectedCategoryId == null && automaticCategory?.id == rule.id),
+                                onClick = { selectedCategoryId = rule.id },
+                                label = { Text(rule.name) }
+                            )
+                        }
+                    }
+                    SettingsToggle("Wi-Fi only", wifiOnly) { wifiOnly = it }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Connections: ${threadCount.toInt()}", color = InkPrimary)
                         Slider(
@@ -777,55 +1022,19 @@ private fun DownloadsScreen(
                 }
             },
             confirmButton = {
-                TextButton(modifier = Modifier.liquidPress(), onClick = {
-                    try {
-                        val torrentUri = pendingTorrentUri
-                        val headers = requestHeaders
-                        if (torrentUri != null) {
-                            scope.launch {
-                                try {
-                                    val torrent = withContext(Dispatchers.IO) {
-                                        cacheTorrent(context, torrentUri)
-                                    }
-                                    DownloadService.enqueueTorrent(context, torrent.absolutePath)
-                                    records = DownloadHistory.all(context)
-                                    url = ""
-                                    pendingTorrentUri = null
-                                    requestHeaders = null
-                                    showAddDialog = false
-                                } catch (error: Exception) {
-                                    Toast.makeText(
-                                        context,
-                                        error.message ?: "Unable to add torrent",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                }
-                            }
-                        } else {
-                            DownloadService.enqueue(
-                                context,
-                                url.trim(),
-                                userAgent = headers?.userAgent,
-                                threads = threadCount.toInt(),
-                                referer = headers?.referer,
-                                cookie = headers?.cookie
-                            )
-                            url = ""
-                            requestHeaders = null
-                            showAddDialog = false
-                        }
-                    } catch (error: IllegalArgumentException) {
-                        Toast.makeText(context, error.message ?: "Invalid URL", Toast.LENGTH_LONG).show()
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(modifier = Modifier.liquidPress(), onClick = { enqueueFromDialog(true) }) {
+                        Text("Add (Queue paused)")
                     }
-                }) { Text("Download", color = Accent) }
+                    TextButton(modifier = Modifier.liquidPress(), onClick = ::dismissDialog) { Text("Cancel") }
+                    Button(
+                        modifier = Modifier.liquidPress(),
+                        onClick = { enqueueFromDialog(false) },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentBright, contentColor = Color.White)
+                    ) { Text("Start") }
+                }
             },
-            dismissButton = {
-                TextButton(modifier = Modifier.liquidPress(), onClick = {
-                    showAddDialog = false
-                    pendingTorrentUri = null
-                    requestHeaders = null
-                }) { Text("Cancel") }
-            },
+            dismissButton = {},
             containerColor = GlassSurface,
             titleContentColor = InkPrimary,
             textContentColor = InkPrimary
@@ -889,7 +1098,11 @@ private fun DownloadCard(
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
-private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier) {
+private fun BrowserScreen(
+    session: BrowserSession,
+    onDownloadRequested: (ExternalDownloadRequest) -> Unit,
+    modifier: Modifier = Modifier
+) {
     val context = LocalContext.current
     val tabs = session.tabs
     val nextTabId by session.nextTabId
@@ -987,19 +1200,26 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
         }
     }
 
+    fun requestMediaDownload(media: DetectedMedia, url: String = media.url, dashId: String? = null) {
+        onDownloadRequested(
+            ExternalDownloadRequest(
+                url = url,
+                userAgent = media.userAgent,
+                referer = media.referer,
+                cookie = sameOriginCookie(url, media.referer),
+                title = Uri.parse(url).lastPathSegment,
+                dashRepresentationId = dashId,
+                requestId = System.nanoTime()
+            )
+        )
+        activeTab.detectedMedia.remove(media)
+        mediaQualities = mediaQualities - media.url
+        if (activeTab.detectedMedia.isEmpty()) showMediaSheet = false
+    }
+
     fun enqueueQuality(media: DetectedMedia, quality: DownloadQuality) {
         try {
-            DownloadService.enqueue(
-                context,
-                quality.url,
-                media.userAgent,
-                referer = media.referer,
-                cookie = sameOriginCookie(quality.url, media.referer),
-                dashRepresentationId = quality.dashRepresentationId
-            )
-            activeTab.detectedMedia.remove(media)
-            mediaQualities = mediaQualities - media.url
-            if (activeTab.detectedMedia.isEmpty()) showMediaSheet = false
+            requestMediaDownload(media, quality.url, quality.dashRepresentationId)
         } catch (error: IllegalArgumentException) {
             Toast.makeText(context, error.message ?: "Unsupported media URL", Toast.LENGTH_LONG).show()
         }
@@ -1557,34 +1777,13 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                                             ?.setPrimaryClip(ClipData.newPlainText("Media URL", media.url))
                                         Toast.makeText(context, "Media URL copied", Toast.LENGTH_SHORT).show()
                                     }
-                                    GlassButton("Download") {
+                                    GlassButton("Download File") {
                                         try {
-                                            DownloadService.enqueue(
-                                                context,
-                                                media.url,
-                                                media.userAgent,
-                                                referer = media.referer,
-                                                cookie = sameOriginCookie(media.url, media.referer)
-                                            )
-                                            activeTab.detectedMedia.remove(media)
-                                            if (activeTab.detectedMedia.isEmpty()) showMediaSheet = false
+                                            requestMediaDownload(media)
                                         } catch (error: IllegalArgumentException) {
                                             Toast.makeText(
                                                 context,
                                                 error.message ?: "Unsupported media URL",
-                                                Toast.LENGTH_LONG
-                                            ).show()
-                                        }
-                                    }
-                                    GlassButton("Android system") {
-                                        try {
-                                            enqueueSystemDownload(context, media)
-                                            activeTab.detectedMedia.remove(media)
-                                            if (activeTab.detectedMedia.isEmpty()) showMediaSheet = false
-                                        } catch (error: Exception) {
-                                            Toast.makeText(
-                                                context,
-                                                error.message ?: "System download failed",
                                                 Toast.LENGTH_LONG
                                             ).show()
                                         }
@@ -1992,6 +2191,7 @@ private fun SettingsScreen(
     var message by remember { mutableStateOf<String?>(null) }
     var settingsSearch by remember { mutableStateOf("") }
     var showPermissions by remember { mutableStateOf(false) }
+    var showCategories by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var updatingFilters by remember { mutableStateOf(false) }
     var showSearchEngines by remember { mutableStateOf(false) }
@@ -2062,7 +2262,13 @@ private fun SettingsScreen(
         DateFormat.getDateTimeInstance().format(lastFilterUpdate)
     }
 
-    if (showPermissions) {
+    if (showCategories) {
+        CategoryManagementScreen(
+            settings = settings,
+            update = ::update,
+            onBack = { showCategories = false }
+        )
+    } else if (showPermissions) {
         val storageGranted = remember(permissionRefresh) {
             hasDownloadsStorageAccess(context)
         }
@@ -2216,10 +2422,17 @@ private fun SettingsScreen(
             }
         }
         if (settingsSearch.matchesSettingsFilter(
-                "download storage save path location folder concurrent connections speed limit duplicate overwrite skip missing tasks auto speed up reassignment size modification time"
+                "download storage save path location folder category categories file type extensions concurrent connections speed limit duplicate overwrite skip missing tasks auto speed up reassignment size modification time"
             )
         ) {
         SettingsSection("Download & Storage", summary = settings.saveDirectory) {
+            SettingsToggle(
+                "Enable categories (Automatically sort into subdirectories by file type)",
+                settings.enableCategories
+            ) { update(settings.copy(enableCategories = it)) }
+            GlassButton("Category Management · ${settings.categoryRules.size} categories") {
+                showCategories = true
+            }
             Text("Download location", color = InkPrimary)
             Text(
                 "/storage/emulated/0/${settings.saveDirectory}",
@@ -2332,6 +2545,149 @@ private fun SettingsScreen(
         }
         message?.let { Text(it, color = Color(0xFFB91C1C)) }
     }
+    }
+}
+
+@Composable
+private fun CategoryManagementScreen(
+    settings: DownloadSettings,
+    update: (DownloadSettings) -> Unit,
+    onBack: () -> Unit
+) {
+    var editing by remember { mutableStateOf<CategoryRule?>(null) }
+    var name by remember { mutableStateOf("") }
+    var subfolder by remember { mutableStateOf("") }
+    var extensions by remember { mutableStateOf("") }
+    var editorError by remember { mutableStateOf<String?>(null) }
+    var creating by remember { mutableStateOf(false) }
+
+    fun openEditor(rule: CategoryRule?, isCreating: Boolean) {
+        editing = rule
+        creating = isCreating
+        name = rule?.name.orEmpty()
+        subfolder = rule?.subfolder.orEmpty()
+        extensions = rule?.extensions?.joinToString(", ").orEmpty()
+        editorError = null
+    }
+
+    Column(
+        Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(modifier = Modifier.liquidPress(), onClick = onBack) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back to settings")
+            }
+            Text("Category Management", style = MaterialTheme.typography.headlineSmall, color = InkPrimary)
+        }
+        SettingsToggle(
+            "Enable categories (Automatically sort into subdirectories by file type)",
+            settings.enableCategories
+        ) { update(settings.copy(enableCategories = it)) }
+        settings.categoryRules.forEach { rule ->
+            Column(
+                Modifier.fillMaxWidth().glassPanel(RoundedCornerShape(14.dp)).padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        when (rule.iconKey) {
+                            "video" -> Icons.Rounded.Movie
+                            "audio" -> Icons.Rounded.MusicNote
+                            "image" -> Icons.Rounded.Image
+                            "subtitles" -> Icons.Rounded.Subtitles
+                            "documents" -> Icons.Rounded.Description
+                            "archives" -> Icons.Rounded.Archive
+                            "programs" -> Icons.Rounded.Apps
+                            else -> Icons.Rounded.Folder
+                        },
+                        contentDescription = null,
+                        tint = Accent
+                    )
+                    Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                        Text(rule.name, style = MaterialTheme.typography.titleMedium, color = InkPrimary)
+                        Text("Subfolder: ${rule.subfolder}", color = InkSecondary)
+                    }
+                    IconButton(modifier = Modifier.liquidPress(), onClick = { openEditor(rule, false) }) {
+                        Icon(Icons.Rounded.Settings, contentDescription = "Edit ${rule.name}", tint = Accent)
+                    }
+                    IconButton(
+                        modifier = Modifier.liquidPress(),
+                        onClick = {
+                            val defaultRule = DefaultCategoryRules.firstOrNull { it.id == rule.id }
+                            val next = if (defaultRule != null) {
+                                settings.categoryRules.map { if (it.id == rule.id) defaultRule else it }
+                            } else {
+                                settings.categoryRules.filterNot { it.id == rule.id }
+                            }
+                            update(settings.copy(categoryRules = next))
+                        }
+                    ) {
+                        Icon(
+                            if (DefaultCategoryRules.any { it.id == rule.id }) Icons.Rounded.Refresh else Icons.Rounded.Close,
+                            contentDescription = if (DefaultCategoryRules.any { it.id == rule.id }) "Reset ${rule.name}" else "Delete ${rule.name}",
+                            tint = Accent
+                        )
+                    }
+                }
+                Text(
+                    if (rule.extensions.isEmpty()) "Fallback category" else rule.extensions.joinToString(", "),
+                    color = InkPrimary.copy(alpha = 0.72f),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+        GlassButton("+ Add category") { openEditor(null, true) }
+    }
+
+    if (editing != null || creating) {
+        AlertDialog(
+            onDismissRequest = { creating = false; editing = null },
+            title = { Text(if (creating) "Add category" else "Edit category") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true)
+                    OutlinedTextField(subfolder, { subfolder = it }, label = { Text("Subfolder") }, singleLine = true)
+                    OutlinedTextField(extensions, { extensions = it }, label = { Text("Extensions, comma-separated") })
+                    editorError?.let { Text(it, color = Color(0xFFB91C1C)) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val normalizedFolder = subfolder.trim().trim('/')
+                    val parsedExtensions = extensions.split(',').map { it.trim().lowercase().removePrefix(".") }
+                        .filter(String::isNotBlank).distinct()
+                    if (name.isBlank() || normalizedFolder.isBlank() ||
+                        normalizedFolder.split('/').any { it == "." || it == ".." } ||
+                        parsedExtensions.any { !it.matches(Regex("[a-z0-9]+")) }
+                    ) {
+                        editorError = "Enter a name, safe subfolder, and valid extensions."
+                    } else {
+                        val edited = editing
+                        val replacement = (edited ?: CategoryRule(
+                            "custom-${System.currentTimeMillis()}", name.trim(), normalizedFolder,
+                            parsedExtensions, "other"
+                        )).copy(
+                            name = name.trim(),
+                            subfolder = normalizedFolder,
+                            extensions = parsedExtensions
+                        )
+                        val next = if (creating) settings.categoryRules + replacement else {
+                            settings.categoryRules.map { if (it.id == edited?.id) replacement else it }
+                        }
+                        update(settings.copy(categoryRules = next))
+                        creating = false
+                        editing = null
+                    }
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { creating = false; editing = null }) { Text("Cancel") }
+            },
+            containerColor = GlassSurface,
+            titleContentColor = InkPrimary,
+            textContentColor = InkPrimary
+        )
     }
 }
 
@@ -2813,6 +3169,19 @@ private fun formatBytes(size: ULong): String {
         unit++
     }
     return "%.1f %s".format(amount, units[unit])
+}
+
+private data class DownloadProbe(val fileName: String, val sizeBytes: Long?, val supportsResume: Boolean)
+
+private fun formatExactBytes(bytes: Long): String {
+    val units = listOf("B", "KB", "MB", "GB", "TB")
+    var amount = bytes.toDouble()
+    var unit = 0
+    while (amount >= 1024.0 && unit < units.lastIndex) {
+        amount /= 1024.0
+        unit++
+    }
+    return "%.2f %s".format(amount, units[unit])
 }
 
 internal fun preferredResolutionRank(label: String, preferred: PreferredResolution): Int {

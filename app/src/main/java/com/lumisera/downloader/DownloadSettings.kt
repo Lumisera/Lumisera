@@ -2,6 +2,33 @@ package com.lumisera.downloader
 
 import android.content.Context
 import android.net.Uri
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class CategoryRule(
+    val id: String,
+    val name: String,
+    val subfolder: String,
+    val extensions: List<String>,
+    val iconKey: String
+)
+
+val DefaultCategoryRules = listOf(
+    CategoryRule("video", "Video", "Video", listOf("mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "ts", "m2ts", "3gp"), "video"),
+    CategoryRule("audio", "Audio", "Audio", listOf("mp3", "flac", "wav", "aac", "ogg", "m4a", "opus", "wma", "alac"), "audio"),
+    CategoryRule("images", "Images", "Images", listOf("jpg", "jpeg", "png", "gif", "webp", "avif", "svg", "bmp", "heic", "heif"), "image"),
+    CategoryRule("subtitles", "Subtitles", "Subtitles", listOf("srt", "ass", "ssa", "sub", "vtt", "idx", "lrc"), "subtitles"),
+    CategoryRule("documents", "Documents", "Documents", listOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "epub", "mobi", "md", "csv"), "documents"),
+    CategoryRule("archives", "Archives", "Archives", listOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "tgz", "001"), "archives"),
+    CategoryRule("programs", "Programs", "Programs", listOf("apk", "apks", "apkm", "xapk", "exe", "msi", "dmg", "pkg", "deb", "rpm", "iso", "img", "bin"), "programs"),
+    CategoryRule("other", "Other", "Other", emptyList(), "other")
+)
+
+internal fun categoryForFileName(fileName: String, rules: List<CategoryRule>): CategoryRule? {
+    val extension = fileName.substringAfterLast('.', "").lowercase()
+    return rules.firstOrNull { it.id != "other" && extension in it.extensions }
+        ?: rules.firstOrNull { it.id == "other" }
+}
 
 data class DownloadSettings(
     val saveDirectory: String = "Download/Lumisera",
@@ -24,7 +51,9 @@ data class DownloadSettings(
     val torrentP2pPluginEnabled: Boolean = true,
     val torrentDhtEnabled: Boolean = true,
     val torrentTrackerAnnouncementsEnabled: Boolean = true,
-    val internetArchivePluginEnabled: Boolean = true
+    val internetArchivePluginEnabled: Boolean = true,
+    val enableCategories: Boolean = true,
+    val categoryRules: List<CategoryRule> = DefaultCategoryRules
 )
 
 enum class DuplicateFilePolicy(val label: String) {
@@ -102,7 +131,9 @@ object DownloadSettingsStore {
             torrentP2pPluginEnabled = preferences.getBoolean("torrentP2pPluginEnabled", true),
             torrentDhtEnabled = preferences.getBoolean("torrentDhtEnabled", true),
             torrentTrackerAnnouncementsEnabled = preferences.getBoolean("torrentTrackerAnnouncementsEnabled", true),
-            internetArchivePluginEnabled = preferences.getBoolean("internetArchivePluginEnabled", true)
+            internetArchivePluginEnabled = preferences.getBoolean("internetArchivePluginEnabled", true),
+            enableCategories = preferences.getBoolean("enableCategories", true),
+            categoryRules = decodeCategoryRules(preferences.getString("categoryRules", null))
         )
     }
 
@@ -145,8 +176,43 @@ object DownloadSettingsStore {
                     settings.torrentTrackerAnnouncementsEnabled
                 )
                 .putBoolean("internetArchivePluginEnabled", settings.internetArchivePluginEnabled)
+                .putBoolean("enableCategories", settings.enableCategories)
+                .putString("categoryRules", encodeCategoryRules(settings.categoryRules))
                 .commit()
         ) { "Failed to save download settings" }
+    }
+
+    private fun encodeCategoryRules(rules: List<CategoryRule>): String = JSONArray().apply {
+        rules.forEach { rule ->
+            put(JSONObject().apply {
+                put("id", rule.id)
+                put("name", rule.name)
+                put("subfolder", rule.subfolder)
+                put("extensions", JSONArray(rule.extensions.map { it.lowercase().removePrefix(".") }))
+                put("iconKey", rule.iconKey)
+            })
+        }
+    }.toString()
+
+    private fun decodeCategoryRules(value: String?): List<CategoryRule> {
+        if (value == null) return DefaultCategoryRules
+        return try {
+            val array = JSONArray(value)
+            List(array.length()) { index ->
+                val item = array.getJSONObject(index)
+                CategoryRule(
+                    id = item.getString("id"),
+                    name = item.getString("name"),
+                    subfolder = item.getString("subfolder"),
+                    extensions = item.getJSONArray("extensions").let { extensions ->
+                        List(extensions.length()) { extensions.getString(it).lowercase().removePrefix(".") }
+                    },
+                    iconKey = item.optString("iconKey", "other")
+                )
+            }.takeIf { it.isNotEmpty() } ?: DefaultCategoryRules
+        } catch (_: Exception) {
+            DefaultCategoryRules
+        }
     }
 
     fun fileNameFromUrl(url: String): String? =

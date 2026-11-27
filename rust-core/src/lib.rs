@@ -42,6 +42,13 @@ pub struct DownloadProgress {
 }
 
 #[derive(Clone, uniffi::Record)]
+pub struct DownloadMetadata {
+    pub file_name: String,
+    pub size_bytes: Option<i64>,
+    pub supports_resume: bool,
+}
+
+#[derive(Clone, uniffi::Record)]
 pub struct HlsVariant {
     pub label: String,
     pub bandwidth: u64,
@@ -513,6 +520,20 @@ pub fn warm_up_engine() -> Result<(), CoreError> {
 }
 
 fn client(user_agent: Option<&str>, referer: Option<&str>) -> Result<Client, CoreError> {
+    client_with_timeouts(
+        user_agent,
+        referer,
+        Duration::from_secs(20),
+        Duration::from_secs(120),
+    )
+}
+
+fn client_with_timeouts(
+    user_agent: Option<&str>,
+    referer: Option<&str>,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<Client, CoreError> {
     let mut headers = standard_headers();
     if let Some(referer) = referer.filter(|value| !value.trim().is_empty()) {
         let parsed = Url::parse(referer)
@@ -527,8 +548,8 @@ fn client(user_agent: Option<&str>, referer: Option<&str>) -> Result<Client, Cor
         headers.insert(header::REFERER, value);
     }
     let mut builder = tuned_client_builder()
-        .connect_timeout(Duration::from_secs(20))
-        .read_timeout(Duration::from_secs(120))
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
         .user_agent("Lumisera/1.0 (Android download manager)")
         .default_headers(headers);
     if let Some(user_agent) = user_agent.filter(|value| !value.trim().is_empty()) {
@@ -537,6 +558,134 @@ fn client(user_agent: Option<&str>, referer: Option<&str>) -> Result<Client, Cor
     builder
         .build()
         .map_err(|error| CoreError::Download(error.to_string()))
+}
+
+#[uniffi::export]
+pub fn probe_download_metadata(
+    url: String,
+    user_agent: Option<String>,
+    referer: Option<String>,
+    cookie: Option<String>,
+) -> Result<DownloadMetadata, CoreError> {
+    let parsed = Url::parse(&url).map_err(|error| CoreError::InvalidUrl(error.to_string()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CoreError::InvalidUrl(
+            "Only HTTP and HTTPS URLs can be probed".into(),
+        ));
+    }
+    let http = client_with_timeouts(
+        user_agent.as_deref(),
+        referer.as_deref(),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )?;
+    let cookie = cookie_header(cookie.as_deref())?;
+    runtime()?.block_on(async move {
+        let mut file_name = parsed
+            .path_segments()
+            .and_then(Iterator::last)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("download")
+            .to_owned();
+        let mut size_bytes = None;
+        let mut supports_resume = false;
+        let mut got_response = false;
+
+        let head = attach_same_origin_cookie(
+            http.head(parsed.clone()),
+            &parsed,
+            &parsed,
+            cookie.as_ref(),
+        )
+        .send()
+        .await;
+        if let Ok(response) = head {
+            got_response = true;
+            size_bytes = response
+                .content_length()
+                .and_then(|length| i64::try_from(length).ok());
+            supports_resume = response
+                .headers()
+                .get(header::ACCEPT_RANGES)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.split(',').any(|part| part.trim().eq_ignore_ascii_case("bytes")));
+            if let Some(name) = disposition_filename(response.headers()) {
+                file_name = name;
+            }
+        }
+
+        if !got_response || !supports_resume || size_bytes.is_none() {
+            let range = attach_same_origin_cookie(
+                http.get(parsed.clone()).header(header::RANGE, "bytes=0-0"),
+                &parsed,
+                &parsed,
+                cookie.as_ref(),
+            )
+            .send()
+            .await
+            .map_err(|error| CoreError::Download(error.to_string()))?;
+            got_response = true;
+            supports_resume = range.status() == StatusCode::PARTIAL_CONTENT
+                || range
+                    .headers()
+                    .get(header::ACCEPT_RANGES)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| {
+                        value.split(',').any(|part| part.trim().eq_ignore_ascii_case("bytes"))
+                    });
+            if let Some(total) = range
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.rsplit('/').next())
+                .and_then(|value| value.parse::<i64>().ok())
+            {
+                size_bytes = Some(total);
+            } else if size_bytes.is_none() && range.status() != StatusCode::PARTIAL_CONTENT {
+                size_bytes = range
+                    .content_length()
+                    .and_then(|length| i64::try_from(length).ok());
+            }
+            if let Some(name) = disposition_filename(range.headers()) {
+                file_name = name;
+            }
+        }
+
+        if !got_response {
+            return Err(CoreError::Download("Metadata probe received no response".into()));
+        }
+        Ok(DownloadMetadata {
+            file_name,
+            size_bytes,
+            supports_resume,
+        })
+    })
+}
+
+fn disposition_filename(headers: &header::HeaderMap) -> Option<String> {
+    let value = headers
+        .get(header::CONTENT_DISPOSITION)?
+        .to_str()
+        .ok()?;
+    for parameter in value.split(';').map(str::trim) {
+        let Some((key, raw_value)) = parameter.split_once('=') else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("filename*") {
+            let encoded = raw_value.trim_matches('"').split("''").nth(1).unwrap_or(raw_value);
+            if let Some((_, decoded)) = url::form_urlencoded::parse(
+                format!("name={encoded}").as_bytes(),
+            )
+            .next()
+            {
+                return Some(decoded.into_owned());
+            }
+        }
+        if key.eq_ignore_ascii_case("filename") {
+            return Some(raw_value.trim().trim_matches('"').to_owned());
+        }
+    }
+    None
 }
 
 fn standard_headers() -> header::HeaderMap {
@@ -3101,6 +3250,24 @@ mod tests {
         net::TcpListener,
         thread,
     };
+
+    #[test]
+    fn parses_content_disposition_filename_parameters() {
+        let mut headers = header::HeaderMap::new();
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            header::HeaderValue::from_static(
+                "attachment; creation-date=now; filename*=UTF-8''my%20file.zip",
+            ),
+        );
+        assert_eq!(disposition_filename(&headers).as_deref(), Some("my file.zip"));
+
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            header::HeaderValue::from_static("attachment; filename=plain.txt"),
+        );
+        assert_eq!(disposition_filename(&headers).as_deref(), Some("plain.txt"));
+    }
 
     #[test]
     fn parses_and_applies_server_last_modified_time() {
