@@ -1,13 +1,16 @@
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     sync::OnceLock,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_util::{stream, StreamExt, TryStreamExt};
 use reqwest::{header, Client, StatusCode};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::Mutex;
 use url::Url;
 
 uniffi::setup_scaffolding!();
@@ -20,6 +23,55 @@ pub enum CoreError {
     Download(String),
     #[error("File operation failed: {0}")]
     File(String),
+}
+
+struct SpeedLimiter {
+    bytes_per_second: u64,
+    state: Mutex<(f64, Instant)>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct RangeCheckpoint {
+    url: String,
+    total_size: u64,
+    chunk_size: u64,
+    completed: Vec<bool>,
+}
+
+impl SpeedLimiter {
+    fn new(kilobytes_per_second: u32) -> Option<Arc<Self>> {
+        let bytes_per_second = u64::from(kilobytes_per_second).saturating_mul(1024);
+        (bytes_per_second > 0).then(|| {
+            Arc::new(Self {
+                bytes_per_second,
+                state: Mutex::new((bytes_per_second as f64, Instant::now())),
+            })
+        })
+    }
+
+    async fn acquire(&self, mut bytes: u64) {
+        while bytes > 0 {
+            let amount = bytes.min(self.bytes_per_second);
+            loop {
+                let wait = {
+                    let mut state = self.state.lock().await;
+                    let elapsed = state.1.elapsed().as_secs_f64();
+                    state.0 = (state.0 + elapsed * self.bytes_per_second as f64)
+                        .min(self.bytes_per_second as f64);
+                    state.1 = Instant::now();
+                    if state.0 >= amount as f64 {
+                        state.0 -= amount as f64;
+                        break;
+                    }
+                    Duration::from_secs_f64(
+                        (amount as f64 - state.0) / self.bytes_per_second as f64,
+                    )
+                };
+                tokio::time::sleep(wait).await;
+            }
+            bytes -= amount;
+        }
+    }
 }
 
 fn runtime() -> Result<&'static tokio::runtime::Runtime, CoreError> {
@@ -35,11 +87,25 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, CoreError> {
         .map_err(|error| CoreError::Download(error.clone()))
 }
 
-fn client(user_agent: Option<&str>) -> Result<Client, CoreError> {
+fn client(user_agent: Option<&str>, referer: Option<&str>) -> Result<Client, CoreError> {
+    let mut headers = header::HeaderMap::new();
+    if let Some(referer) = referer.filter(|value| !value.trim().is_empty()) {
+        let parsed = Url::parse(referer)
+            .map_err(|error| CoreError::InvalidUrl(format!("Invalid Referer URL: {error}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(CoreError::InvalidUrl(
+                "Referer must use HTTP or HTTPS".into(),
+            ));
+        }
+        let value = header::HeaderValue::from_str(referer)
+            .map_err(|error| CoreError::InvalidUrl(format!("Invalid Referer header: {error}")))?;
+        headers.insert(header::REFERER, value);
+    }
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(120))
         .user_agent("Lumisera/1.0 (Android download manager)");
+    builder = builder.default_headers(headers);
     if let Some(user_agent) = user_agent.filter(|value| !value.trim().is_empty()) {
         builder = builder.user_agent(user_agent);
     }
@@ -48,21 +114,62 @@ fn client(user_agent: Option<&str>) -> Result<Client, CoreError> {
         .map_err(|error| CoreError::Download(error.to_string()))
 }
 
+fn cookie_header(cookie: Option<&str>) -> Result<Option<header::HeaderValue>, CoreError> {
+    cookie
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            let mut value = header::HeaderValue::from_str(value).map_err(|error| {
+                CoreError::InvalidUrl(format!("Invalid Cookie header: {error}"))
+            })?;
+            value.set_sensitive(true);
+            Ok(value)
+        })
+        .transpose()
+}
+
+fn attach_same_origin_cookie(
+    request: reqwest::RequestBuilder,
+    request_url: &Url,
+    source_url: &Url,
+    cookie: Option<&header::HeaderValue>,
+) -> reqwest::RequestBuilder {
+    if request_url.origin() == source_url.origin() {
+        if let Some(cookie) = cookie {
+            return request.header(header::COOKIE, cookie.clone());
+        }
+    }
+    request
+}
+
 #[uniffi::export]
 pub fn download_file(
     url: String,
     destination: String,
     user_agent: Option<String>,
+    referer: Option<String>,
+    cookie: Option<String>,
     threads: u32,
+    speed_limit_kbps: u32,
 ) -> Result<String, CoreError> {
-    runtime()?.block_on(download(url, destination, user_agent, threads))
+    runtime()?.block_on(download(
+        url,
+        destination,
+        user_agent,
+        referer,
+        cookie,
+        threads,
+        speed_limit_kbps,
+    ))
 }
 
 async fn download(
     url: String,
     destination: String,
     user_agent: Option<String>,
+    referer: Option<String>,
+    cookie: Option<String>,
     threads: u32,
+    speed_limit_kbps: u32,
 ) -> Result<String, CoreError> {
     let parsed = Url::parse(&url).map_err(|error| CoreError::InvalidUrl(error.to_string()))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -77,13 +184,25 @@ async fn download(
             .await
             .map_err(|error| CoreError::File(error.to_string()))?;
     }
-    let client = client(user_agent.as_deref())?;
+    let client = client(user_agent.as_deref(), referer.as_deref())?;
+    let cookie = cookie_header(cookie.as_deref())?;
+    let speed_limiter = SpeedLimiter::new(speed_limit_kbps);
     if threads > 1 {
-        if let Some(size) = probe_range_support(&client, &parsed).await? {
+        if let Some(size) = probe_range_support(&client, &parsed, cookie.as_ref()).await? {
             if size > 1 {
-                return download_ranges(client, parsed, target, size, threads.clamp(1, 64)).await;
+                return download_ranges(
+                    client,
+                    parsed,
+                    target,
+                    size,
+                    threads.clamp(1, 64),
+                    speed_limiter,
+                    cookie,
+                )
+                .await;
             }
         }
+        let _ = tokio::fs::remove_file(checkpoint_path(&target)).await;
     }
 
     for attempt in 0..5_u32 {
@@ -100,7 +219,12 @@ async fn download(
             .await
             .map_err(|error| CoreError::File(error.to_string()))?
             .len();
-        let mut request = client.get(parsed.clone());
+        let mut request = attach_same_origin_cookie(
+            client.get(parsed.clone()),
+            &parsed,
+            &parsed,
+            cookie.as_ref(),
+        );
         if offset > 0 {
             request = request.header(header::RANGE, format!("bytes={offset}-"));
         }
@@ -142,6 +266,9 @@ async fn download(
         while let Some(item) = body.next().await {
             match item {
                 Ok(bytes) => {
+                    if let Some(limiter) = &speed_limiter {
+                        limiter.acquire(bytes.len() as u64).await;
+                    }
                     if let Err(error) = file.write_all(&bytes).await {
                         return Err(CoreError::File(error.to_string()));
                     }
@@ -190,13 +317,24 @@ pub fn download_hls(
     playlist_url: String,
     destination: String,
     user_agent: Option<String>,
+    referer: Option<String>,
+    cookie: Option<String>,
 ) -> Result<String, CoreError> {
-    runtime()?.block_on(download_playlist(playlist_url, destination, user_agent))
+    runtime()?.block_on(download_playlist(
+        playlist_url,
+        destination,
+        user_agent,
+        referer,
+        cookie,
+    ))
 }
 
-async fn probe_range_support(client: &Client, url: &Url) -> Result<Option<u64>, CoreError> {
-    let response = client
-        .get(url.clone())
+async fn probe_range_support(
+    client: &Client,
+    url: &Url,
+    cookie: Option<&header::HeaderValue>,
+) -> Result<Option<u64>, CoreError> {
+    let response = attach_same_origin_cookie(client.get(url.clone()), url, url, cookie)
         .header(header::RANGE, "bytes=0-0")
         .send()
         .await
@@ -220,74 +358,179 @@ async fn download_ranges(
     target: PathBuf,
     total_size: u64,
     threads: u32,
+    speed_limiter: Option<Arc<SpeedLimiter>>,
+    cookie: Option<header::HeaderValue>,
 ) -> Result<String, CoreError> {
     let part = part_path(&target);
+    let checkpoint_file = checkpoint_path(&target);
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|error| CoreError::File(error.to_string()))?;
     }
-    let setup = tokio::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&part)
-        .await
-        .map_err(|error| CoreError::File(error.to_string()))?;
-    setup
-        .set_len(total_size)
-        .await
-        .map_err(|error| CoreError::File(error.to_string()))?;
-    drop(setup);
-
     let workers = u64::from(threads).min(total_size).max(1);
     let chunk_size = total_size.div_ceil(workers);
-    let ranges = (0..workers).filter_map(|index| {
-        let start = index * chunk_size;
-        if start >= total_size {
-            return None;
-        }
-        Some((start, (start + chunk_size - 1).min(total_size - 1)))
-    });
+    let ranges: Vec<(usize, u64, u64)> = (0..workers)
+        .filter_map(|index| {
+            let start = index * chunk_size;
+            if start >= total_size {
+                return None;
+            }
+            Some((
+                index as usize,
+                start,
+                (start + chunk_size - 1).min(total_size - 1),
+            ))
+        })
+        .collect();
+    let checkpoint = read_checkpoint(
+        &checkpoint_file,
+        url.as_str(),
+        total_size,
+        chunk_size,
+        ranges.len(),
+    )
+    .await?;
+    let part_size = tokio::fs::metadata(&part)
+        .await
+        .map(|metadata| metadata.len())
+        .ok();
+    if part_size != Some(total_size) {
+        let setup = tokio::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&part)
+            .await
+            .map_err(|error| CoreError::File(error.to_string()))?;
+        setup
+            .set_len(total_size)
+            .await
+            .map_err(|error| CoreError::File(error.to_string()))?;
+        save_checkpoint(&checkpoint_file, &checkpoint).await?;
+    }
 
-    stream::iter(ranges)
+    let checkpoint = Arc::new(Mutex::new(checkpoint));
+    let completed = checkpoint.lock().await.completed.clone();
+    let pending = ranges
+        .into_iter()
+        .filter(|(index, _, _)| !completed[*index])
+        .collect::<Vec<_>>();
+    stream::iter(pending)
         .map(Ok::<_, CoreError>)
-        .try_for_each_concurrent(threads as usize, |(start, end)| {
+        .try_for_each_concurrent(threads as usize, |(index, start, end)| {
             let client = client.clone();
             let url = url.clone();
             let part = part.clone();
-            async move { download_range(&client, &url, &part, start, end, total_size).await }
+            let speed_limiter = speed_limiter.clone();
+            let cookie = cookie.clone();
+            let checkpoint = checkpoint.clone();
+            let checkpoint_file = checkpoint_file.clone();
+            async move {
+                download_range(
+                    RangeTransfer {
+                        client: &client,
+                        url: &url,
+                        part: &part,
+                        total_size,
+                        speed_limiter,
+                        cookie,
+                    },
+                    start,
+                    end,
+                )
+                .await?;
+                let mut state = checkpoint.lock().await;
+                state.completed[index] = true;
+                save_checkpoint(&checkpoint_file, &state).await
+            }
         })
         .await?;
 
     tokio::fs::rename(&part, &target)
         .await
         .map_err(|error| CoreError::File(error.to_string()))?;
+    let _ = tokio::fs::remove_file(checkpoint_file).await;
     Ok(target.to_string_lossy().into_owned())
 }
 
+async fn read_checkpoint(
+    path: &Path,
+    url: &str,
+    total_size: u64,
+    chunk_size: u64,
+    range_count: usize,
+) -> Result<RangeCheckpoint, CoreError> {
+    let existing = match tokio::fs::read(path).await {
+        Ok(bytes) => serde_json::from_slice::<RangeCheckpoint>(&bytes).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(CoreError::File(error.to_string())),
+    };
+    if let Some(checkpoint) = existing.filter(|checkpoint| {
+        checkpoint.url == url
+            && checkpoint.total_size == total_size
+            && checkpoint.chunk_size == chunk_size
+            && checkpoint.completed.len() == range_count
+    }) {
+        return Ok(checkpoint);
+    }
+    let _ = tokio::fs::remove_file(path).await;
+    Ok(RangeCheckpoint {
+        url: url.to_string(),
+        total_size,
+        chunk_size,
+        completed: vec![false; range_count],
+    })
+}
+
+async fn save_checkpoint(path: &Path, checkpoint: &RangeCheckpoint) -> Result<(), CoreError> {
+    let temp_path = checkpoint_temp_path(path);
+    let contents =
+        serde_json::to_vec(checkpoint).map_err(|error| CoreError::File(error.to_string()))?;
+    tokio::fs::write(&temp_path, contents)
+        .await
+        .map_err(|error| CoreError::File(error.to_string()))?;
+    tokio::fs::rename(temp_path, path)
+        .await
+        .map_err(|error| CoreError::File(error.to_string()))
+}
+
+struct RangeTransfer<'a> {
+    client: &'a Client,
+    url: &'a Url,
+    part: &'a Path,
+    total_size: u64,
+    speed_limiter: Option<Arc<SpeedLimiter>>,
+    cookie: Option<header::HeaderValue>,
+}
+
 async fn download_range(
-    client: &Client,
-    url: &Url,
-    part: &Path,
+    transfer: RangeTransfer<'_>,
     start: u64,
     end: u64,
-    total_size: u64,
 ) -> Result<(), CoreError> {
+    let RangeTransfer {
+        client,
+        url,
+        part,
+        total_size,
+        speed_limiter,
+        cookie,
+    } = transfer;
     for attempt in 0..5_u32 {
-        let response = match client
-            .get(url.clone())
-            .header(header::RANGE, format!("bytes={start}-{end}"))
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(_) if attempt < 4 => {
-                retry_delay(attempt).await;
-                continue;
-            }
-            Err(error) => return Err(CoreError::Download(error.to_string())),
-        };
+        let response =
+            match attach_same_origin_cookie(client.get(url.clone()), url, url, cookie.as_ref())
+                .header(header::RANGE, format!("bytes={start}-{end}"))
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(_) if attempt < 4 => {
+                    retry_delay(attempt).await;
+                    continue;
+                }
+                Err(error) => return Err(CoreError::Download(error.to_string())),
+            };
         if response.status() != StatusCode::PARTIAL_CONTENT
             || parse_content_range(response.headers()) != Some((start, end, total_size))
         {
@@ -312,7 +555,12 @@ async fn download_range(
             match item {
                 Ok(bytes) => {
                     if written + bytes.len() as u64 > expected {
-                        return Err(CoreError::Download("Server exceeded requested byte range".into()));
+                        return Err(CoreError::Download(
+                            "Server exceeded requested byte range".into(),
+                        ));
+                    }
+                    if let Some(limiter) = &speed_limiter {
+                        limiter.acquire(bytes.len() as u64).await;
                     }
                     file.write_all(&bytes)
                         .await
@@ -347,25 +595,32 @@ async fn download_playlist(
     playlist_url: String,
     destination: String,
     user_agent: Option<String>,
+    referer: Option<String>,
+    cookie: Option<String>,
 ) -> Result<String, CoreError> {
-    let playlist = Url::parse(&playlist_url)
-        .map_err(|error| CoreError::InvalidUrl(error.to_string()))?;
+    let playlist =
+        Url::parse(&playlist_url).map_err(|error| CoreError::InvalidUrl(error.to_string()))?;
     if !matches!(playlist.scheme(), "http" | "https") {
         return Err(CoreError::InvalidUrl(
             "Only HTTP and HTTPS playlists are supported".into(),
         ));
     }
-    let http = client(user_agent.as_deref())?;
-    let text = http
-        .get(playlist.clone())
-        .send()
-        .await
-        .map_err(|error| CoreError::Download(error.to_string()))?
-        .error_for_status()
-        .map_err(|error| CoreError::Download(error.to_string()))?
-        .text()
-        .await
-        .map_err(|error| CoreError::Download(error.to_string()))?;
+    let http = client(user_agent.as_deref(), referer.as_deref())?;
+    let cookie = cookie_header(cookie.as_deref())?;
+    let text = attach_same_origin_cookie(
+        http.get(playlist.clone()),
+        &playlist,
+        &playlist,
+        cookie.as_ref(),
+    )
+    .send()
+    .await
+    .map_err(|error| CoreError::Download(error.to_string()))?
+    .error_for_status()
+    .map_err(|error| CoreError::Download(error.to_string()))?
+    .text()
+    .await
+    .map_err(|error| CoreError::Download(error.to_string()))?;
     let segments = parse_hls_segments(&playlist, &text)?;
     let target = PathBuf::from(destination);
     let part = part_path(&target);
@@ -380,16 +635,23 @@ async fn download_playlist(
     let mut chunks = stream::iter(segments)
         .map(|segment| {
             let http = http.clone();
+            let playlist = playlist.clone();
+            let cookie = cookie.clone();
             async move {
-                http.get(segment)
-                    .send()
-                    .await
-                    .map_err(|error| CoreError::Download(error.to_string()))?
-                    .error_for_status()
-                    .map_err(|error| CoreError::Download(error.to_string()))?
-                    .bytes()
-                    .await
-                    .map_err(|error| CoreError::Download(error.to_string()))
+                attach_same_origin_cookie(
+                    http.get(segment.clone()),
+                    &segment,
+                    &playlist,
+                    cookie.as_ref(),
+                )
+                .send()
+                .await
+                .map_err(|error| CoreError::Download(error.to_string()))?
+                .error_for_status()
+                .map_err(|error| CoreError::Download(error.to_string()))?
+                .bytes()
+                .await
+                .map_err(|error| CoreError::Download(error.to_string()))
             }
         })
         .buffered(4);
@@ -412,7 +674,11 @@ async fn download_playlist(
 
 fn parse_hls_segments(playlist: &Url, content: &str) -> Result<Vec<Url>, CoreError> {
     let mut segments = Vec::new();
-    for line in content.lines().map(str::trim).filter(|line| !line.is_empty()) {
+    for line in content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
         if line.starts_with("#EXT-X-STREAM-INF") {
             return Err(CoreError::Download(
                 "Master playlists are not supported; choose a media playlist".into(),
@@ -436,7 +702,9 @@ fn parse_hls_segments(playlist: &Url, content: &str) -> Result<Vec<Url>, CoreErr
         }
     }
     if segments.is_empty() {
-        return Err(CoreError::Download("Playlist contains no media segments".into()));
+        return Err(CoreError::Download(
+            "Playlist contains no media segments".into(),
+        ));
     }
     Ok(segments)
 }
@@ -445,6 +713,18 @@ fn part_path(target: &Path) -> PathBuf {
     let mut part_name = target.as_os_str().to_os_string();
     part_name.push(".part");
     PathBuf::from(part_name)
+}
+
+fn checkpoint_path(target: &Path) -> PathBuf {
+    let mut name = target.as_os_str().to_os_string();
+    name.push(".lumisera.ckpt");
+    PathBuf::from(name)
+}
+
+fn checkpoint_temp_path(target: &Path) -> PathBuf {
+    let mut name = target.as_os_str().to_os_string();
+    name.push(".tmp");
+    PathBuf::from(name)
 }
 
 fn valid_content_range(headers: &header::HeaderMap, offset: u64) -> bool {
@@ -489,21 +769,99 @@ mod tests {
     #[test]
     fn rejects_master_encrypted_and_empty_playlists() {
         let base = Url::parse("https://media.example/list.m3u8").unwrap();
-        assert!(parse_hls_segments(&base, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nchild.m3u8").is_err());
+        assert!(
+            parse_hls_segments(&base, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nchild.m3u8")
+                .is_err()
+        );
         assert!(parse_hls_segments(&base, "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\nseg.ts").is_err());
         assert!(parse_hls_segments(&base, "#EXTM3U\n#EXT-X-ENDLIST").is_err());
     }
 
     #[test]
     fn validates_resumed_content_range_bounds() {
-        let valid = header::HeaderMap::from_iter([
-            (header::CONTENT_RANGE, "bytes 6-10/11".parse().unwrap()),
-        ]);
-        let incomplete = header::HeaderMap::from_iter([
-            (header::CONTENT_RANGE, "bytes 6-9/11".parse().unwrap()),
-        ]);
+        let valid = header::HeaderMap::from_iter([(
+            header::CONTENT_RANGE,
+            "bytes 6-10/11".parse().unwrap(),
+        )]);
+        let incomplete = header::HeaderMap::from_iter([(
+            header::CONTENT_RANGE,
+            "bytes 6-9/11".parse().unwrap(),
+        )]);
         assert!(valid_content_range(&valid, 6));
         assert!(!valid_content_range(&incomplete, 6));
+    }
+
+    #[test]
+    fn cookies_are_attached_only_to_the_source_origin() {
+        let http = client(None, None).unwrap();
+        let source = Url::parse("https://media.example/video.m3u8").unwrap();
+        let same_origin = Url::parse("https://media.example/segment.ts").unwrap();
+        let cross_origin = Url::parse("https://cdn.example/segment.ts").unwrap();
+        let cookie = cookie_header(Some("session=private")).unwrap();
+
+        let request = attach_same_origin_cookie(
+            http.get(same_origin.clone()),
+            &same_origin,
+            &source,
+            cookie.as_ref(),
+        )
+        .build()
+        .unwrap();
+        assert_eq!(
+            request.headers().get(header::COOKIE).unwrap(),
+            "session=private"
+        );
+        assert!(request
+            .headers()
+            .get(header::COOKIE)
+            .unwrap()
+            .is_sensitive());
+
+        let request = attach_same_origin_cookie(
+            http.get(cross_origin.clone()),
+            &cross_origin,
+            &source,
+            cookie.as_ref(),
+        )
+        .build()
+        .unwrap();
+        assert!(!request.headers().contains_key(header::COOKIE));
+        assert!(cookie_header(Some("session=secret\r\nInjected: true")).is_err());
+    }
+
+    #[test]
+    fn checkpoints_are_bound_to_source_size_and_chunk_layout() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint_file = directory.path().join("download.lumisera.ckpt");
+        let checkpoint = RangeCheckpoint {
+            url: "https://example.test/asset".into(),
+            total_size: 100,
+            chunk_size: 25,
+            completed: vec![true, false, false, false],
+        };
+        let rt = runtime().unwrap();
+        rt.block_on(save_checkpoint(&checkpoint_file, &checkpoint))
+            .unwrap();
+        let restored = rt
+            .block_on(read_checkpoint(
+                &checkpoint_file,
+                "https://example.test/asset",
+                100,
+                25,
+                4,
+            ))
+            .unwrap();
+        assert_eq!(restored.completed, vec![true, false, false, false]);
+        let fresh = rt
+            .block_on(read_checkpoint(
+                &checkpoint_file,
+                "https://example.test/other",
+                100,
+                25,
+                4,
+            ))
+            .unwrap();
+        assert_eq!(fresh.completed, vec![false; 4]);
     }
 
     #[test]
@@ -532,7 +890,10 @@ mod tests {
                 format!("http://{address}/file"),
                 target.to_string_lossy().into_owned(),
                 None,
+                None,
+                None,
                 1,
+                0,
             ))
             .unwrap();
         server.join().unwrap();
@@ -568,7 +929,10 @@ mod tests {
                     .as_deref()
                     .and_then(|value| value.split_once('-'))
                     .map(|(start, end)| {
-                        (start.parse::<usize>().unwrap(), end.parse::<usize>().unwrap())
+                        (
+                            start.parse::<usize>().unwrap(),
+                            end.parse::<usize>().unwrap(),
+                        )
                     })
                     .unwrap();
                 let body = &content[start..=end];
@@ -593,7 +957,10 @@ mod tests {
                 format!("http://{address}/file"),
                 target.to_string_lossy().into_owned(),
                 None,
+                None,
+                None,
                 4,
+                0,
             ))
             .unwrap();
         server.join().unwrap();

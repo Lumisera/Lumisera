@@ -10,6 +10,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
@@ -28,11 +30,13 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class DownloadService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = AtomicInteger()
+    private val runningJobs = AtomicInteger()
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
@@ -64,14 +68,25 @@ class DownloadService : Service() {
         }
         val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "Download" }
         val userAgent = intent.getStringExtra(EXTRA_USER_AGENT)
+        val referer = intent.getStringExtra(EXTRA_REFERER)
+        val cookie = intent.getStringExtra(EXTRA_COOKIE)
         val threads = intent.getIntExtra(EXTRA_THREADS, 8).coerceIn(1, 64)
         serviceScope.launch {
+            var acquiredSlot = false
             try {
+                val settings = DownloadSettingsStore.read(this@DownloadService)
+                DownloadHistory.put(
+                    this@DownloadService,
+                    DownloadRecord(id, title, url, "Queued", null, System.currentTimeMillis(), null)
+                )
+                awaitSlot(settings.maxConcurrent)
+                acquiredSlot = true
+                if (settings.wifiOnly) awaitWifi()
                 DownloadHistory.put(
                     this@DownloadService,
                     DownloadRecord(id, title, url, "Downloading", null, System.currentTimeMillis(), null)
                 )
-                val resultUri = fetchAndPublish(url, title, userAgent, threads)
+                val resultUri = fetchAndPublish(url, title, userAgent, referer, cookie, threads, settings)
                 DownloadHistory.put(
                     this@DownloadService,
                     DownloadRecord(id, title, url, "Completed", resultUri.toString(), System.currentTimeMillis(), null)
@@ -86,6 +101,7 @@ class DownloadService : Service() {
                 getSystemService(NotificationManager::class.java)
                     .notify(NOTIFICATION_ID, notification("Download failed: ${error.message ?: "unknown error"}"))
             } finally {
+                if (acquiredSlot) runningJobs.decrementAndGet()
                 if (activeJobs.decrementAndGet() == 0) {
                     releaseLocks()
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -121,7 +137,36 @@ class DownloadService : Service() {
         wifiLock = null
     }
 
-    private suspend fun fetchAndPublish(url: String, title: String, userAgent: String?, threads: Int): Uri {
+    private suspend fun awaitSlot(limit: Int) {
+        while (true) {
+            val current = runningJobs.get()
+            if (current < limit && runningJobs.compareAndSet(current, current + 1)) return
+            delay(200)
+        }
+    }
+
+    private suspend fun awaitWifi() {
+        val connectivity = getSystemService(ConnectivityManager::class.java)
+            ?: throw IOException("Network service is unavailable")
+        while (true) {
+            val network = connectivity.activeNetwork
+            val capabilities = network?.let(connectivity::getNetworkCapabilities)
+            if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            ) return
+            delay(10_000)
+        }
+    }
+
+    private suspend fun fetchAndPublish(
+        url: String,
+        title: String,
+        userAgent: String?,
+        referer: String?,
+        cookie: String?,
+        threads: Int,
+        settings: DownloadSettings
+    ): Uri {
         val workDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
             ?: throw IOException("App download storage is unavailable")
         if (!workDir.exists() && !workDir.mkdirs()) throw IOException("Cannot create download directory")
@@ -135,8 +180,16 @@ class DownloadService : Service() {
         }
         val temporary = File(workDir, safeName)
         val path = kotlinx.coroutines.withContext(Dispatchers.IO) {
-            if (isHls) downloadHls(url, temporary.absolutePath, userAgent)
-            else                         downloadFile(url, temporary.absolutePath, userAgent, threads.toUInt())
+            if (isHls) downloadHls(url, temporary.absolutePath, userAgent, referer, cookie)
+            else                                                 downloadFile(
+                url,
+                temporary.absolutePath,
+                userAgent,
+                referer,
+                cookie,
+                threads.toUInt(),
+                settings.speedLimitKbps.toUInt()
+            )
         }
         val source = File(path)
         if (!source.isFile || source.length() == 0L) throw IOException("The server returned an empty file")
@@ -147,7 +200,7 @@ class DownloadService : Service() {
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, safeName)
             put(MediaStore.Downloads.MIME_TYPE, mime)
-            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(MediaStore.Downloads.RELATIVE_PATH, settings.saveDirectory)
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
         val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -214,9 +267,18 @@ class DownloadService : Service() {
         private const val EXTRA_ID = "id"
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_USER_AGENT = "user_agent"
+        private const val EXTRA_REFERER = "referer"
+        private const val EXTRA_COOKIE = "cookie"
         private const val EXTRA_THREADS = "threads"
 
-        fun enqueue(context: Context, url: String, userAgent: String? = null, threads: Int = 8) {
+        fun enqueue(
+            context: Context,
+            url: String,
+            userAgent: String? = null,
+            threads: Int = DownloadSettingsStore.read(context).defaultThreads,
+            referer: String? = null,
+            cookie: String? = null
+        ) {
             val parsed = Uri.parse(url)
             require(parsed.scheme == "http" || parsed.scheme == "https") {
                 "Only HTTP and HTTPS links can be downloaded"
@@ -230,6 +292,8 @@ class DownloadService : Service() {
                 .putExtra(EXTRA_ID, id)
                 .putExtra(EXTRA_TITLE, title)
                 .putExtra(EXTRA_USER_AGENT, userAgent)
+                .putExtra(EXTRA_REFERER, referer)
+                .putExtra(EXTRA_COOKIE, cookie)
                 .putExtra(EXTRA_THREADS, threads)
             androidx.core.content.ContextCompat.startForegroundService(context, intent)
         }

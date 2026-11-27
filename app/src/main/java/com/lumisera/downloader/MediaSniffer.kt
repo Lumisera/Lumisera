@@ -38,11 +38,14 @@ object MediaSniffer {
         } catch (_: URISyntaxException) {
             return false
         }
-        return blockedHosts.any { host == it || host.endsWith(".$it") }
+        return HostBlocklist.contains(host) || blockedHosts.any { host == it || host.endsWith(".$it") }
     }
 }
 
-internal fun normalizeBrowserInput(input: String): String? {
+internal fun normalizeBrowserInput(
+    input: String,
+    searchEngine: SearchEngine = SearchEngine.GOOGLE
+): String? {
     val value = input.trim()
     if (value.isEmpty()) return null
     val candidate = if (value.contains("://")) value else "https://$value"
@@ -55,7 +58,7 @@ internal fun normalizeBrowserInput(input: String): String? {
         return parsed.toASCIIString()
     }
     if (value.any(Char::isWhitespace)) {
-        return "https://www.google.com/search?q=" +
+        return searchEngine.urlPrefix +
             java.net.URLEncoder.encode(value, java.nio.charset.StandardCharsets.UTF_8.name())
     }
     return null

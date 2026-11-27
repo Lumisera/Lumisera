@@ -3,6 +3,7 @@ package com.lumisera.downloader
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
+import android.app.DownloadManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
@@ -19,6 +20,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -34,11 +36,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -51,7 +55,12 @@ import androidx.compose.material.icons.rounded.Brightness4
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.FindInPage
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Tab
 import androidx.compose.material3.AlertDialog
@@ -66,6 +75,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -93,8 +103,13 @@ import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import androidx.core.content.ContextCompat
 import java.io.ByteArrayInputStream
+import java.net.URI
+import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val notificationPermission =
@@ -108,8 +123,12 @@ class MainActivity : ComponentActivity() {
         ) {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+
         setContent {
             MaterialTheme {
+                LaunchedEffect(Unit) {
+                    withContext(Dispatchers.IO) { HostBlocklist.initialize(applicationContext) }
+                }
                 Box(Modifier.fillMaxSize()) {
                     Image(
                         painter = painterResource(R.drawable.app_bg),
@@ -140,11 +159,21 @@ private fun DownloadManagerApp() {
                 contentColor = Color.White,
                 tonalElevation = 0.dp
             ) {
-                listOf("Downloads", "Browser", "Search").forEachIndexed { index, label ->
+                listOf("Downloads", "Browser", "Search", "Settings").forEachIndexed { index, label ->
                     NavigationBarItem(
                         selected = selected == index,
                         onClick = { selected = index },
-                        icon = { Text(label.take(1)) },
+                        icon = {
+                            Icon(
+                                when (index) {
+                                    0 -> Icons.Rounded.Download
+                                    1 -> Icons.Rounded.Language
+                                    2 -> Icons.Rounded.Search
+                                    else -> Icons.Rounded.Settings
+                                },
+                                contentDescription = label
+                            )
+                        },
                         label = { Text(label) },
                         colors = androidx.compose.material3.NavigationBarItemDefaults.colors(
                             selectedIconColor = Color.White,
@@ -162,7 +191,8 @@ private fun DownloadManagerApp() {
             when (selected) {
                 0 -> DownloadsScreen()
                 1 -> BrowserScreen(browserSession)
-                else -> SearchScreen()
+                2 -> SearchScreen()
+                else -> SettingsScreen()
             }
         }
     }
@@ -172,7 +202,8 @@ private fun DownloadManagerApp() {
 private fun DownloadsScreen(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     var url by remember { mutableStateOf("") }
-    var threadCount by remember { mutableFloatStateOf(8f) }
+    val settings = remember { DownloadSettingsStore.read(context) }
+    var threadCount by remember { mutableFloatStateOf(settings.defaultThreads.toFloat()) }
     var records by remember { mutableStateOf(DownloadHistory.all(context)) }
     LaunchedEffect(context) {
         while (true) {
@@ -256,6 +287,7 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
     var selectedTabId by session.selectedTabId
     var showTabSheet by remember { mutableStateOf(false) }
     var showBookmarks by remember { mutableStateOf(false) }
+    var showHistory by remember { mutableStateOf(false) }
     var showMediaSheet by remember { mutableStateOf(false) }
     var showFind by remember { mutableStateOf(false) }
     var findText by remember { mutableStateOf("") }
@@ -277,7 +309,7 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
     }
 
     fun navigate(input: String) {
-        val target = normalizeBrowserInput(input)
+        val target = normalizeBrowserInput(input, DownloadSettingsStore.read(context).searchEngine)
         if (target == null) {
             Toast.makeText(context, "Enter a valid website or search query", Toast.LENGTH_LONG).show()
             return
@@ -360,6 +392,9 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                 BrowserAction(Icons.Rounded.Bookmark, "Bookmarks") { showBookmarks = true }
             }
             item {
+                BrowserAction(Icons.Rounded.History, "History") { showHistory = true }
+            }
+            item {
                 BrowserAction(
                     Icons.Rounded.Computer,
                     if (activeTab.desktopMode) "Desktop on" else "Desktop",
@@ -436,7 +471,7 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                 AndroidView(
                     modifier = Modifier.fillMaxSize().zIndex(if (tab.id == selectedTabId) 1f else 0f),
                     factory = { viewContext ->
-                        WebView(viewContext).apply {
+                        val webView = WebView(viewContext).apply {
                             layoutParams = ViewGroup.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -464,7 +499,9 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                                     request: WebResourceRequest
                                 ): WebResourceResponse? {
                                     val target = request.url.toString()
-                                    if (MediaSniffer.shouldBlock(target)) {
+                                    if (DownloadSettingsStore.read(context).adBlockEnabled &&
+                                        MediaSniffer.shouldBlock(target)
+                                    ) {
                                         (context as? ComponentActivity)?.runOnUiThread {
                                             blockedCount++
                                         }
@@ -476,7 +513,11 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                                     }
                                     if (MediaSniffer.isMedia(target, null)) {
                                         (context as? ComponentActivity)?.runOnUiThread {
-                                            tab.addMedia(target, request.requestHeaders["User-Agent"])
+                                            tab.addMedia(
+                                                target,
+                                                request.requestHeaders["User-Agent"] ?: tab.defaultUserAgent,
+                                                request.requestHeaders["Referer"] ?: tab.address
+                                            )
                                         }
                                     }
                                     return super.shouldInterceptRequest(view, request)
@@ -490,21 +531,36 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     tab.progress = 100
                                     if (!url.isNullOrBlank()) tab.address = url
+                                    view?.let { BrowserHistory.add(context, tab.title, it.url.orEmpty()) }
+                                    tab.swipeRefresh?.isRefreshing = false
                                 }
                             }
                             setDownloadListener(
                                 DownloadListener { target, userAgent, _, mimeType, _ ->
                                     if (MediaSniffer.isMedia(target, mimeType)) {
-                                        tab.addMedia(target, userAgent)
+                                        tab.addMedia(target, userAgent ?: tab.defaultUserAgent, tab.webView?.url ?: tab.address)
                                     } else {
                                         Toast.makeText(context, "Unsupported download type", Toast.LENGTH_LONG).show()
                                     }
                                 }
                             )
                             tab.webView = this
-                            if (tab.address == "https://") loadUrl(DEFAULT_HOME)
-                            else loadUrl(tab.address)
                         }
+                        val refresh = SwipeRefreshLayout(viewContext).apply {
+                            setColorSchemeColors(AndroidColor.WHITE)
+                            setProgressBackgroundColorSchemeColor(AndroidColor.DKGRAY)
+                            setOnRefreshListener { webView.reload() }
+                            addView(
+                                webView,
+                                FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                            )
+                        }
+                        tab.swipeRefresh = refresh
+                        if (tab.address == "https://") webView.loadUrl(DEFAULT_HOME) else webView.loadUrl(tab.address)
+                        refresh
                     },
                     update = { view ->
                         view.layoutParams = ViewGroup.LayoutParams(
@@ -514,9 +570,13 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                         view.visibility = if (tab.id == selectedTabId) View.VISIBLE else View.GONE
                     },
                     onRelease = { view ->
-                        view.stopLoading()
-                        view.destroy()
-                        if (tab.webView === view) tab.webView = null
+                        tab.webView?.let {
+                            it.stopLoading()
+                            it.destroy()
+                        }
+                        view.removeAllViews()
+                        tab.swipeRefresh = null
+                        tab.webView = null
                     }
                 )
             }
@@ -586,24 +646,74 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
         )
     }
 
+    if (showHistory) {
+        val history = BrowserHistory.read(context)
+        AlertDialog(
+            onDismissRequest = { showHistory = false },
+            title = { Text("History") },
+            text = {
+                LazyColumn {
+                    items(history, key = Bookmark::url) { entry ->
+                        TextButton(
+                            onClick = {
+                                activeTab.address = entry.url
+                                activeTab.webView?.loadUrl(entry.url)
+                                showHistory = false
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(Modifier.fillMaxWidth()) {
+                                Text(entry.title, maxLines = 1)
+                                Text(entry.url, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    BrowserHistory.clear(context)
+                    showHistory = false
+                }) { Text("Clear history") }
+            }
+        )
+    }
+
     if (showMediaSheet) {
         ModalBottomSheet(onDismissRequest = { showMediaSheet = false }) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Detected media", style = MaterialTheme.typography.titleLarge)
                 Text(
-                    "Only public URL and browser User-Agent are used. Cookies and Authorization headers are never exported.",
+                    "Same-origin cookies are used only for the active Lumisera request and are not saved. Android's system fallback does not receive cookies.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 activeTab.detectedMedia.forEach { media ->
                     Column(Modifier.fillMaxWidth().glassPanel().padding(12.dp)) {
                         Text(media.url, maxLines = 2)
-                        GlassButton("Download") {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GlassButton("Lumisera") {
                             try {
-                                DownloadService.enqueue(context, media.url, media.userAgent)
+                                DownloadService.enqueue(
+                                    context,
+                                    media.url,
+                                    media.userAgent,
+                                    referer = media.referer,
+                                    cookie = sameOriginCookie(media.url, media.referer)
+                                )
                                 activeTab.detectedMedia.remove(media)
                                 if (activeTab.detectedMedia.isEmpty()) showMediaSheet = false
                             } catch (error: IllegalArgumentException) {
                                 Toast.makeText(context, error.message ?: "Unsupported media URL", Toast.LENGTH_LONG).show()
+                            }
+                            }
+                            GlassButton("Android system") {
+                                try {
+                                    enqueueSystemDownload(context, media)
+                                    activeTab.detectedMedia.remove(media)
+                                    if (activeTab.detectedMedia.isEmpty()) showMediaSheet = false
+                                } catch (error: Exception) {
+                                    Toast.makeText(context, error.message ?: "System download failed", Toast.LENGTH_LONG).show()
+                                }
                             }
                         }
                     }
@@ -625,6 +735,7 @@ private class BrowserSession {
 
 private class BrowserTab(val id: Long) {
     var webView: WebView? = null
+    var swipeRefresh: SwipeRefreshLayout? = null
     var defaultUserAgent: String? = null
     var title by mutableStateOf("New tab")
     var address by mutableStateOf(DEFAULT_HOME)
@@ -633,13 +744,60 @@ private class BrowserTab(val id: Long) {
     var forceDark by mutableStateOf(false)
     val detectedMedia = mutableStateListOf<DetectedMedia>()
 
-    fun addMedia(url: String, userAgent: String?) {
-        if (detectedMedia.none { it.url == url }) detectedMedia.add(DetectedMedia(url, userAgent))
+    fun addMedia(url: String, userAgent: String?, referer: String?) {
+        if (detectedMedia.none { it.url == url }) detectedMedia.add(DetectedMedia(url, userAgent, referer))
     }
 }
 
-private data class DetectedMedia(val url: String, val userAgent: String?)
+private data class DetectedMedia(val url: String, val userAgent: String?, val referer: String?)
 private data class Bookmark(val title: String, val url: String)
+
+private fun sameOriginCookie(targetUrl: String, pageUrl: String?): String? {
+    if (!isSameOrigin(targetUrl, pageUrl)) return null
+    return CookieManager.getInstance().getCookie(targetUrl)?.takeIf(String::isNotBlank)
+}
+
+internal fun isSameOrigin(targetUrl: String, pageUrl: String?): Boolean {
+    if (pageUrl.isNullOrBlank()) return false
+    val target = runCatching { URI(targetUrl) }.getOrNull() ?: return false
+    val page = runCatching { URI(pageUrl) }.getOrNull() ?: return false
+    val targetScheme = target.scheme?.lowercase() ?: return false
+    val pageScheme = page.scheme?.lowercase() ?: return false
+    if (targetScheme !in setOf("http", "https") || target.host.isNullOrBlank() ||
+        !targetScheme.equals(pageScheme, ignoreCase = true) ||
+        !target.host.equals(page.host, ignoreCase = true)
+    ) return false
+    fun URI.normalizedPort(): Int =
+        port.takeIf { it >= 0 } ?: if (scheme.equals("https", true)) 443 else 80
+    return target.normalizedPort() == page.normalizedPort()
+}
+
+private fun enqueueSystemDownload(context: android.content.Context, media: DetectedMedia) {
+    val parsed = URI(media.url)
+    require(parsed.scheme == "http" || parsed.scheme == "https") { "Only HTTP(S) links can be downloaded" }
+    val fileName = parsed.path.substringAfterLast('/').takeIf(String::isNotBlank)
+        ?: "download-${System.currentTimeMillis()}"
+    val request = DownloadManager.Request(Uri.parse(media.url))
+        .setTitle(fileName)
+        .setDescription("Downloading with Android Download Manager")
+        .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+        .setDestinationInExternalPublicDir(
+            android.os.Environment.DIRECTORY_DOWNLOADS,
+            "Lumisera/$fileName"
+        )
+    media.userAgent?.takeIf(String::isNotBlank)?.let {
+        request.addRequestHeader("User-Agent", it)
+    }
+    media.referer?.takeIf { value ->
+        runCatching { URI(value).scheme in setOf("http", "https") }.getOrDefault(false)
+    }?.let {
+        request.addRequestHeader("Referer", it)
+    }
+    val manager = context.getSystemService(DownloadManager::class.java)
+        ?: error("Android Download Manager is unavailable")
+    val id = manager.enqueue(request)
+    check(id > 0) { "Android Download Manager rejected the request" }
+}
 
 private object BrowserBookmarks {
     private const val PREFS = "browser_bookmarks"
@@ -670,6 +828,42 @@ private object BrowserBookmarks {
     }
 }
 
+private object BrowserHistory {
+    private const val PREFS = "browser_history"
+    private const val KEY = "items"
+
+    @Synchronized
+    fun read(context: android.content.Context): List<Bookmark> = try {
+        val array = JSONArray(context.getSharedPreferences(PREFS, 0).getString(KEY, "[]"))
+        (0 until array.length()).mapNotNull { index ->
+            val value = array.optJSONObject(index) ?: return@mapNotNull null
+            Bookmark(value.optString("title"), value.optString("url"))
+                .takeIf { it.url.startsWith("http://") || it.url.startsWith("https://") }
+        }
+    } catch (_: org.json.JSONException) {
+        emptyList()
+    }
+
+    @Synchronized
+    fun add(context: android.content.Context, title: String, url: String) {
+        if (!(url.startsWith("http://") || url.startsWith("https://"))) return
+        val items = (listOf(Bookmark(title, url)) + read(context).filterNot { it.url == url }).take(1_000)
+        val json = JSONArray().apply {
+            items.forEach { put(JSONObject().put("title", it.title).put("url", it.url)) }
+        }
+        check(context.getSharedPreferences(PREFS, 0).edit().putString(KEY, json.toString()).commit()) {
+            "Unable to save browser history"
+        }
+    }
+
+    @Synchronized
+    fun clear(context: android.content.Context) {
+        check(context.getSharedPreferences(PREFS, 0).edit().remove(KEY).commit()) {
+            "Unable to clear browser history"
+        }
+    }
+}
+
 @Composable
 private fun BrowserAction(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -683,6 +877,103 @@ private fun BrowserAction(
             contentDescription = description,
             tint = if (enabled) Color.White else Color.White.copy(alpha = 0.35f)
         )
+    }
+}
+
+@Composable
+private fun SettingsScreen(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    var settings by remember { mutableStateOf(DownloadSettingsStore.read(context)) }
+    var directory by remember { mutableStateOf(settings.saveDirectory) }
+    var message by remember { mutableStateOf<String?>(null) }
+
+    fun update(next: DownloadSettings) {
+        DownloadSettingsStore.write(context, next)
+        settings = next
+        message = null
+    }
+
+    Column(
+        modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text("Settings", style = MaterialTheme.typography.headlineMedium, color = Color.White)
+        Column(Modifier.fillMaxWidth().glassPanel().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Save location", style = MaterialTheme.typography.titleMedium, color = Color.White)
+            GlassTextField(directory, { directory = it }, "Download subdirectory")
+            Text("Use a path beginning with Download/, for example Download/Lumisera.", color = Color.White.copy(alpha = 0.72f))
+            GlassButton("Save directory") {
+                try {
+                    update(settings.copy(saveDirectory = directory.trim().trimEnd('/') + "/"))
+                } catch (_: IllegalArgumentException) {
+                    message = "Choose a safe path such as Download/Lumisera."
+                }
+            }
+        }
+        SettingsSlider(
+            title = "Maximum concurrent downloads",
+            value = settings.maxConcurrent.toFloat(),
+            range = 1f..10f,
+            steps = 8,
+            valueText = settings.maxConcurrent.toString()
+        ) { update(settings.copy(maxConcurrent = it.toInt())) }
+        SettingsSlider(
+            title = "Default connections per download",
+            value = settings.defaultThreads.toFloat(),
+            range = 1f..64f,
+            steps = 62,
+            valueText = settings.defaultThreads.toString()
+        ) { update(settings.copy(defaultThreads = it.toInt())) }
+        SettingsSlider(
+            title = "Speed limit (KB/s, 0 = unlimited)",
+            value = settings.speedLimitKbps.toFloat(),
+            range = 0f..2048f,
+            steps = 31,
+            valueText = if (settings.speedLimitKbps == 0) "Unlimited" else "${settings.speedLimitKbps} KB/s"
+        ) { update(settings.copy(speedLimitKbps = it.toInt())) }
+        SettingsToggle("Wi-Fi only", settings.wifiOnly) {
+            update(settings.copy(wifiOnly = it))
+        }
+        SettingsToggle("Block ads and trackers", settings.adBlockEnabled) {
+            update(settings.copy(adBlockEnabled = it))
+        }
+        Column(Modifier.fillMaxWidth().glassPanel().padding(14.dp)) {
+            Text("Default search engine", color = Color.White)
+            GlassButton(settings.searchEngine.label) {
+                val next = SearchEngine.entries[(settings.searchEngine.ordinal + 1) % SearchEngine.entries.size]
+                update(settings.copy(searchEngine = next))
+            }
+        }
+        message?.let { Text(it, color = Color(0xFFFFB4AB)) }
+    }
+}
+
+@Composable
+private fun SettingsSlider(
+    title: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    steps: Int,
+    valueText: String,
+    onValueChange: (Float) -> Unit
+) {
+    Column(Modifier.fillMaxWidth().glassPanel().padding(14.dp)) {
+        Text(title, color = Color.White)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Slider(value, onValueChange, valueRange = range, steps = steps, modifier = Modifier.weight(1f))
+            Text(valueText, color = Color.White, modifier = Modifier.padding(start = 8.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingsToggle(title: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().glassPanel().padding(horizontal = 14.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(title, color = Color.White, modifier = Modifier.weight(1f))
+        Switch(checked, onCheckedChange)
     }
 }
 

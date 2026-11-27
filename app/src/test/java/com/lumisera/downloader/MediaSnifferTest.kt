@@ -28,7 +28,27 @@ class MediaSnifferTest {
         assertEquals("https://example.com/path", normalizeBrowserInput("example.com/path"))
         assertEquals("http://example.com", normalizeBrowserInput("http://example.com"))
         assertEquals("https://www.google.com/search?q=hello+world", normalizeBrowserInput("hello world"))
+        assertEquals(
+            "https://duckduckgo.com/?q=hello+world",
+            normalizeBrowserInput("hello world", SearchEngine.DUCKDUCKGO)
+        )
         assertNull(normalizeBrowserInput(""))
         assertNull(normalizeBrowserInput("javascript:alert(1)"))
+    }
+
+    @Test
+    fun blocklistMatchesExactAndParentDomains() {
+        val hosts = setOf("ads.example", "tracker.test")
+        assertTrue(HostBlocklist.matches("ads.example", hosts))
+        assertTrue(HostBlocklist.matches("sub.ads.example", hosts))
+        assertFalse(HostBlocklist.matches("notads.example", hosts))
+    }
+
+    @Test
+    fun sessionCookiesAreRestrictedToSameOriginMedia() {
+        assertTrue(isSameOrigin("https://example.com:443/video.m3u8", "https://EXAMPLE.com/page"))
+        assertFalse(isSameOrigin("https://cdn.example/video.m3u8", "https://example.com/page"))
+        assertFalse(isSameOrigin("http://example.com/video.mp4", "https://example.com/page"))
+        assertFalse(isSameOrigin("javascript:alert(1)", "https://example.com/page"))
     }
 }
