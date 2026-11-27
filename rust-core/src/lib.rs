@@ -496,7 +496,7 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, CoreError> {
 }
 
 fn client(user_agent: Option<&str>, referer: Option<&str>) -> Result<Client, CoreError> {
-    let mut headers = header::HeaderMap::new();
+    let mut headers = standard_headers();
     if let Some(referer) = referer.filter(|value| !value.trim().is_empty()) {
         let parsed = Url::parse(referer)
             .map_err(|error| CoreError::InvalidUrl(format!("Invalid Referer URL: {error}")))?;
@@ -509,17 +509,42 @@ fn client(user_agent: Option<&str>, referer: Option<&str>) -> Result<Client, Cor
             .map_err(|error| CoreError::InvalidUrl(format!("Invalid Referer header: {error}")))?;
         headers.insert(header::REFERER, value);
     }
-    let mut builder = Client::builder()
+    let mut builder = tuned_client_builder()
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(120))
-        .user_agent("Lumisera/1.0 (Android download manager)");
-    builder = builder.default_headers(headers);
+        .user_agent("Lumisera/1.0 (Android download manager)")
+        .default_headers(headers);
     if let Some(user_agent) = user_agent.filter(|value| !value.trim().is_empty()) {
         builder = builder.user_agent(user_agent);
     }
     builder
         .build()
         .map_err(|error| CoreError::Download(error.to_string()))
+}
+
+fn standard_headers() -> header::HeaderMap {
+    let mut headers = header::HeaderMap::new();
+    headers.insert(header::ACCEPT, header::HeaderValue::from_static("*/*"));
+    headers.insert(
+        header::ACCEPT_ENCODING,
+        header::HeaderValue::from_static("gzip, deflate, br"),
+    );
+    headers.insert(
+        header::ACCEPT_LANGUAGE,
+        header::HeaderValue::from_static("en-US,en;q=0.9"),
+    );
+    headers
+}
+
+fn tuned_client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .http2_initial_stream_window_size(2 * 1024 * 1024)
+        .http2_initial_connection_window_size(4 * 1024 * 1024)
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .max_tls_version(reqwest::tls::Version::TLS_1_3)
+        .tls_built_in_webpki_certs(true)
 }
 
 fn cookie_header(cookie: Option<&str>) -> Result<Option<header::HeaderValue>, CoreError> {
@@ -799,7 +824,8 @@ async fn download(
             &parsed,
             &parsed,
             cookie.as_ref(),
-        );
+        )
+        .header(header::ACCEPT_ENCODING, "identity");
         if offset > 0 {
             request = request.header(header::RANGE, format!("bytes={offset}-"));
         }
@@ -944,6 +970,7 @@ async fn probe_range_support(
         _ = task.cancellation.cancelled() => return Err(CoreError::Cancelled),
         response = attach_same_origin_cookie(client.get(url.clone()), url, url, cookie)
             .header(header::RANGE, "bytes=0-0")
+            .header(header::ACCEPT_ENCODING, "identity")
             .send() => response.map_err(|error| CoreError::Download(error.to_string()))?,
     };
     if response.status() != StatusCode::PARTIAL_CONTENT {
@@ -1229,6 +1256,7 @@ async fn download_range(
             _ = cancellation.cancelled() => return Ok(false),
             response = attach_same_origin_cookie(client.get(url.clone()), url, url, cookie.as_ref())
                 .header(header::RANGE, format!("bytes={current_start}-{end}"))
+                .header(header::ACCEPT_ENCODING, "identity")
                 .send() => response,
         } {
             Ok(response) => response,
@@ -1640,10 +1668,11 @@ pub fn search_subtitles(
 }
 
 fn provider_client() -> Result<Client, CoreError> {
-    Client::builder()
+    tuned_client_builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(45))
         .user_agent("Lumisera Downloader v1.0")
+        .default_headers(standard_headers())
         .build()
         .map_err(|error| CoreError::Download(error.to_string()))
 }
@@ -1762,7 +1791,9 @@ async fn download_playlist(
                         &segment,
                         &playlist,
                         cookie.as_ref(),
-                    ).send() => response.map_err(|error| CoreError::Download(error.to_string()))?,
+                    )
+                    .header(header::ACCEPT_ENCODING, "identity")
+                    .send() => response.map_err(|error| CoreError::Download(error.to_string()))?,
                 };
                 let response = response
                 .error_for_status()
@@ -2068,7 +2099,9 @@ async fn download_dash_inner(
                         &segment,
                         &source_url,
                         cookie.as_ref(),
-                    ).send() => response.map_err(|error| CoreError::Download(error.to_string()))?,
+                    )
+                    .header(header::ACCEPT_ENCODING, "identity")
+                    .send() => response.map_err(|error| CoreError::Download(error.to_string()))?,
                 }
                 .error_for_status()
                 .map_err(|error| CoreError::Download(error.to_string()))?;
@@ -2842,6 +2875,47 @@ mod tests {
         .unwrap();
         assert!(!request.headers().contains_key(header::COOKIE));
         assert!(cookie_header(Some("session=secret\r\nInjected: true")).is_err());
+    }
+
+    #[test]
+    fn client_sends_standard_headers_and_custom_user_agent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                request.push_str(&line);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            request
+        });
+
+        runtime()
+            .unwrap()
+            .block_on(async {
+                client(Some("Lumisera test agent"), None)?
+                    .get(format!("http://{address}/"))
+                    .send()
+                    .await
+                    .map_err(|error| CoreError::Download(error.to_string()))
+            })
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let request = server.join().unwrap().to_ascii_lowercase();
+        assert!(request.contains("accept: */*"));
+        assert!(request.contains("accept-encoding: gzip, deflate, br"));
+        assert!(request.contains("accept-language: en-us,en;q=0.9"));
+        assert!(request.contains("user-agent: lumisera test agent"));
     }
 
     #[test]
