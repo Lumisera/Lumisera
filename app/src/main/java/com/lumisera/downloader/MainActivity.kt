@@ -23,6 +23,7 @@ import android.widget.Toast
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -76,6 +77,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -87,6 +89,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -103,12 +106,21 @@ import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import androidx.core.content.ContextCompat
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.net.URI
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
+import com.lumisera.downloader.nativecore.getDownloadProgress
+import com.lumisera.downloader.nativecore.listDashVariants
+import com.lumisera.downloader.nativecore.listHlsVariants
+import com.lumisera.downloader.nativecore.searchArchiveTorrents
+import com.lumisera.downloader.nativecore.searchSubtitles
+import com.lumisera.downloader.nativecore.TorrentSearchResult
+import com.lumisera.downloader.nativecore.SubtitleSearchResult
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
@@ -205,6 +217,24 @@ private fun DownloadsScreen(modifier: Modifier = Modifier) {
     val settings = remember { DownloadSettingsStore.read(context) }
     var threadCount by remember { mutableFloatStateOf(settings.defaultThreads.toFloat()) }
     var records by remember { mutableStateOf(DownloadHistory.all(context)) }
+    val torrentPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            val torrent = File(context.filesDir, "torrents/torrent-${System.currentTimeMillis()}.torrent")
+            try {
+                if (!torrent.parentFile!!.exists() && !torrent.parentFile!!.mkdirs()) {
+                    error("Unable to create torrent cache")
+                }
+                val input = context.contentResolver.openInputStream(uri)
+                    ?: error("Unable to read selected torrent")
+                input.use { stream -> torrent.outputStream().use(stream::copyTo) }
+                DownloadService.enqueueTorrent(context, torrent.absolutePath)
+                records = DownloadHistory.all(context)
+            } catch (error: Exception) {
+                torrent.delete()
+                Toast.makeText(context, error.message ?: "Unable to add torrent", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
     LaunchedEffect(context) {
         while (true) {
             records = DownloadHistory.all(context)
@@ -213,7 +243,7 @@ private fun DownloadsScreen(modifier: Modifier = Modifier) {
     }
     Column(modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Downloads", style = MaterialTheme.typography.headlineMedium, color = Color.White)
-        GlassTextField(value = url, onValueChange = { url = it }, label = "HTTP or HTTPS URL")
+        GlassTextField(value = url, onValueChange = { url = it }, label = "HTTP(S) URL or magnet link")
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Connections: ${threadCount.toInt()}", color = Color.White)
             Slider(
@@ -235,6 +265,7 @@ private fun DownloadsScreen(modifier: Modifier = Modifier) {
                 }
             }
             GlassButton("Refresh") { records = DownloadHistory.all(context) }
+            GlassButton("Torrent file") { torrentPicker.launch("application/x-bittorrent") }
         }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(records, key = DownloadRecord::id) { record ->
@@ -256,7 +287,10 @@ private fun DownloadsScreen(modifier: Modifier = Modifier) {
                         record.mediaUri?.let { context.contentResolver.delete(Uri.parse(it), null, null) }
                         DownloadHistory.remove(context, record.id)
                         records = DownloadHistory.all(context)
-                    }
+                    },
+                    onPause = { DownloadService.pause(context, record.id) },
+                    onResume = { DownloadService.resume(context, record.id) },
+                    onCancel = { DownloadService.cancel(context, record.id) }
                 )
             }
         }
@@ -264,15 +298,52 @@ private fun DownloadsScreen(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun DownloadCard(record: DownloadRecord, onOpen: () -> Unit, onDelete: () -> Unit) {
+private fun DownloadCard(
+    record: DownloadRecord,
+    onOpen: () -> Unit,
+    onDelete: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onCancel: () -> Unit
+) {
+    var nativeProgress by remember(record.id) { mutableStateOf<com.lumisera.downloader.nativecore.DownloadProgress?>(null) }
+    LaunchedEffect(record.id, record.state) {
+        while (record.state == "Downloading" || record.state == "Paused") {
+            nativeProgress = getDownloadProgress(record.id)
+            kotlinx.coroutines.delay(750)
+        }
+    }
     Column(Modifier.fillMaxWidth().glassPanel().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(record.title, style = MaterialTheme.typography.titleMedium, color = Color.White)
         Text(record.state, color = Color.White.copy(alpha = 0.84f))
+        if (nativeProgress != null) {
+            LinearProgressIndicator(
+                progress = { (nativeProgress!!.percent / 100.0).toFloat().coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth()
+            )
+            val stats = nativeProgress!!
+            Text(
+                "${stats.percent.toInt()}% · ↓ ${stats.downloadSpeedBytesPerSecond / 1024uL} KB/s · ↑ ${stats.uploadSpeedBytesPerSecond / 1024uL} KB/s · ${stats.peerCount} peers",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White.copy(alpha = 0.82f)
+            )
+        }
         if (record.error != null) Text(record.error, color = Color(0xFFFFB4AB))
         Text(record.url, style = MaterialTheme.typography.bodySmall, maxLines = 2, color = Color.White.copy(alpha = 0.70f))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (record.mediaUri != null) GlassButton("Open", onOpen)
-            if (record.state != "Downloading") GlassButton("Delete", onDelete)
+            when (record.state) {
+                "Downloading" -> {
+                    GlassButton("Pause", onPause)
+                    GlassButton("Cancel", onCancel)
+                }
+                "Paused" -> {
+                    GlassButton("Resume", onResume)
+                    GlassButton("Cancel", onCancel)
+                }
+                "Queued" -> GlassButton("Cancel", onCancel)
+            }
+            if (record.state !in setOf("Downloading", "Queued")) GlassButton("Delete", onDelete)
         }
     }
 }
@@ -292,6 +363,9 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
     var showFind by remember { mutableStateOf(false) }
     var findText by remember { mutableStateOf("") }
     var blockedCount by remember { mutableIntStateOf(0) }
+    var mediaQualities by remember { mutableStateOf<Map<String, List<DownloadQuality>>>(emptyMap()) }
+    var loadingQualityUrl by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
     val activeTab = tabs.firstOrNull { it.id == selectedTabId } ?: tabs.first()
 
     fun newTab() {
@@ -316,7 +390,58 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
         }
         activeTab.address = target
         activeTab.detectedMedia.clear()
+        mediaQualities = emptyMap()
         activeTab.webView?.loadUrl(target)
+    }
+
+    fun loadMediaQualities(media: DetectedMedia) {
+        scope.launch {
+            loadingQualityUrl = media.url
+            try {
+                val choices = withContext(Dispatchers.IO) {
+                    val cookie = sameOriginCookie(media.url, media.referer)
+                    if (media.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)) {
+                        listHlsVariants(media.url, media.userAgent, media.referer, cookie).map {
+                            DownloadQuality(it.label, it.playlistUrl, null)
+                        }
+                    } else {
+                        listDashVariants(media.url, media.userAgent, media.referer, cookie).map {
+                            DownloadQuality(it.label, media.url, it.representationId)
+                        }
+                    }
+                }
+                mediaQualities = mediaQualities + (media.url to choices)
+                if (choices.isEmpty()) {
+                    Toast.makeText(context, "No downloadable quality variants were found", Toast.LENGTH_LONG).show()
+                }
+            } catch (error: Exception) {
+                Toast.makeText(
+                    context,
+                    error.message ?: "Unable to load media qualities",
+                    Toast.LENGTH_LONG
+                ).show()
+            } finally {
+                loadingQualityUrl = null
+            }
+        }
+    }
+
+    fun enqueueQuality(media: DetectedMedia, quality: DownloadQuality) {
+        try {
+            DownloadService.enqueue(
+                context,
+                quality.url,
+                media.userAgent,
+                referer = media.referer,
+                cookie = sameOriginCookie(quality.url, media.referer),
+                dashRepresentationId = quality.dashRepresentationId
+            )
+            activeTab.detectedMedia.remove(media)
+            mediaQualities = mediaQualities - media.url
+            if (activeTab.detectedMedia.isEmpty()) showMediaSheet = false
+        } catch (error: IllegalArgumentException) {
+            Toast.makeText(context, error.message ?: "Unsupported media URL", Toast.LENGTH_LONG).show()
+        }
     }
 
     BackHandler(enabled = activeTab.webView?.canGoBack() == true) {
@@ -715,6 +840,24 @@ private fun BrowserScreen(session: BrowserSession, modifier: Modifier = Modifier
                                     Toast.makeText(context, error.message ?: "System download failed", Toast.LENGTH_LONG).show()
                                 }
                             }
+                            if (media.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true) ||
+                                media.url.substringBefore('?').endsWith(".mpd", ignoreCase = true)
+                            ) {
+                                val qualities = mediaQualities[media.url]
+                                if (qualities == null) {
+                                    GlassButton(
+                                        if (loadingQualityUrl == media.url) "Loading qualities…" else "Choose quality"
+                                    ) {
+                                        if (loadingQualityUrl == null) loadMediaQualities(media)
+                                    }
+                                } else {
+                                    qualities.forEach { quality ->
+                                        GlassButton("Download ${quality.label}") {
+                                            enqueueQuality(media, quality)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -750,6 +893,11 @@ private class BrowserTab(val id: Long) {
 }
 
 private data class DetectedMedia(val url: String, val userAgent: String?, val referer: String?)
+private data class DownloadQuality(
+    val label: String,
+    val url: String,
+    val dashRepresentationId: String?
+)
 private data class Bookmark(val title: String, val url: String)
 
 private fun sameOriginCookie(targetUrl: String, pageUrl: String?): String? {
@@ -980,24 +1128,131 @@ private fun SettingsToggle(title: String, checked: Boolean, onCheckedChange: (Bo
 @Composable
 private fun SearchScreen(modifier: Modifier = Modifier) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
-    val records = DownloadHistory.all(context)
-    val matches = records.filter {
-        it.title.contains(query, ignoreCase = true) || it.url.contains(query, ignoreCase = true)
+    var apiKey by remember { mutableStateOf("") }
+    var searchType by remember { mutableStateOf("Torrents") }
+    var searching by remember { mutableStateOf(false) }
+    var torrents by remember { mutableStateOf(emptyList<com.lumisera.downloader.nativecore.TorrentSearchResult>()) }
+    var subtitles by remember { mutableStateOf(emptyList<com.lumisera.downloader.nativecore.SubtitleSearchResult>()) }
+
+    fun search() {
+        if (query.isBlank()) {
+            Toast.makeText(context, "Enter a search term", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (searchType == "Subtitles" && apiKey.isBlank()) {
+            Toast.makeText(context, "Enter an OpenSubtitles API key", Toast.LENGTH_LONG).show()
+            return
+        }
+        val submittedQuery = query.trim()
+        val submittedApiKey = apiKey
+        val submittedType = searchType
+        scope.launch {
+            searching = true
+            try {
+                if (submittedType == "Torrents") {
+                    torrents = withContext(Dispatchers.IO) {
+                        searchArchiveTorrents(submittedQuery, 10u)
+                    }
+                } else {
+                    subtitles = withContext(Dispatchers.IO) {
+                        searchSubtitles(submittedQuery, submittedApiKey)
+                    }
+                }
+            } catch (error: Exception) {
+                Toast.makeText(context, error.message ?: "Search failed", Toast.LENGTH_LONG).show()
+            } finally {
+                searching = false
+            }
+        }
     }
-    Column(modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Search downloads", style = MaterialTheme.typography.headlineMedium, color = Color.White)
-        GlassTextField(value = query, onValueChange = { query = it }, label = "Filename or source URL")
+
+    Column(
+        modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("Search", style = MaterialTheme.typography.headlineMedium, color = Color.White)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            GlassButton(if (searchType == "Torrents") "✓ Public torrents" else "Public torrents") {
+                searchType = "Torrents"
+            }
+            GlassButton(if (searchType == "Subtitles") "✓ Subtitles" else "Subtitles") {
+                searchType = "Subtitles"
+            }
+        }
+        GlassTextField(value = query, onValueChange = { query = it }, label = "Title or search terms")
+        if (searchType == "Subtitles") {
+            GlassTextField(
+                value = apiKey,
+                onValueChange = { apiKey = it },
+                label = "OpenSubtitles API key (memory only)"
+            )
+        }
+        GlassButton(if (searching) "Searching…" else "Search") {
+            if (!searching) search()
+        }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(matches, key = DownloadRecord::id) { record ->
-                Column(Modifier.fillMaxWidth().glassPanel().padding(12.dp)) {
-                    Text(record.title, style = MaterialTheme.typography.titleMedium, color = Color.White)
-                    Text(record.state, color = Color.White.copy(alpha = 0.84f))
-                    Text(record.url, style = MaterialTheme.typography.bodySmall, maxLines = 2, color = Color.White.copy(alpha = 0.70f))
+            if (searchType == "Torrents") {
+                items(torrents, key = TorrentSearchResult::magnetUri) { result ->
+                    Column(
+                        Modifier.fillMaxWidth().glassPanel().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(result.title, style = MaterialTheme.typography.titleMedium, color = Color.White)
+                        Text(
+                            "Internet Archive · ${result.sizeBytes?.let(::formatBytes) ?: "Size unavailable"} · " +
+                                if (result.seeders == null) "Live seed counts unavailable" else
+                                    "${result.seeders} seeders · ${result.leechers ?: 0u} leechers",
+                            color = Color.White.copy(alpha = 0.78f)
+                        )
+                        GlassButton("Download torrent") {
+                            try {
+                                DownloadService.enqueue(context, result.magnetUri, title = result.title)
+                            } catch (error: IllegalArgumentException) {
+                                Toast.makeText(context, error.message ?: "Unable to start torrent", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                }
+            } else {
+                items(subtitles, key = SubtitleSearchResult::downloadUrl) { result ->
+                    Column(
+                        Modifier.fillMaxWidth().glassPanel().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(result.title, style = MaterialTheme.typography.titleMedium, color = Color.White)
+                        Text(
+                            "${result.language} · ${result.release} · ${result.fileName}",
+                            color = Color.White.copy(alpha = 0.78f)
+                        )
+                        GlassButton("Download subtitle") {
+                            try {
+                                DownloadService.enqueue(
+                                    context,
+                                    result.downloadUrl,
+                                    title = result.fileName
+                                )
+                            } catch (error: IllegalArgumentException) {
+                                Toast.makeText(context, error.message ?: "Unable to start subtitle download", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+private fun formatBytes(size: ULong): String {
+    val units = listOf("B", "KB", "MB", "GB", "TB")
+    var amount = size.toDouble()
+    var unit = 0
+    while (amount >= 1024 && unit < units.lastIndex) {
+        amount /= 1024
+        unit++
+    }
+    return "%.1f %s".format(amount, units[unit])
 }
 
 @Composable

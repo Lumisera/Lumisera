@@ -1,6 +1,6 @@
 # Lumisera Downloads
 
-Lumisera is an Android HTTP/HTTPS download manager with a built-in WebView, a Rust transfer engine, resumable downloads, and support for simple unencrypted HLS media playlists containing transport-stream segments.
+Lumisera is an Android download manager with a built-in WebView and a Rust transfer engine for HTTP(S), BitTorrent, HLS, and static MPEG-DASH transfers.
 
 ## Build
 
@@ -28,9 +28,10 @@ Release builds are optimized and signed locally:
 
 ## Behavior and limitations
 
-- HTTP/HTTPS downloads use TLS certificate verification, bounded retries, configurable 1-64-way byte-range transfers, disjoint writes, speed limiting, and completed-range checkpoints in `.lumisera.ckpt` files. Incomplete ranges restart from their beginning after a failure; single-stream resume is supported when the server accepts byte ranges.
+- HTTP/HTTPS downloads use TLS certificate verification, bounded retries, configurable 1-64-way byte-range transfers, disjoint writes, speed limiting, pause/resume/cancel controls, and completed-range checkpoints in `.lumisera.ckpt` files. Incomplete ranges restart from their beginning after a failure; single-stream resume is supported when the server accepts byte ranges.
 - The browser provides retained tabs, URL/search input, back/forward/reload, bookmarks, history, page find, desktop user-agent mode, force-dark support, pull-to-refresh, ad request counting, and media detection. The bundled StevenBlack hosts list blocks 81,822 domains and includes its MIT license. Refresh it with `scripts/update_adblock_hosts.sh`.
 - When a media URL and its referring page have the same origin, Lumisera obtains that URL's cookies from Android's `CookieManager` at the moment the user starts a Lumisera download. Cookies are passed only in memory to the active native request, are not written to disk or logs, and are not sent to cross-origin media. The Android system-download fallback receives the User-Agent and Referer but not cookies.
-- HLS support is limited to media playlists with ordinary HTTP(S) transport-stream segments. Master playlists, encrypted playlists, fragmented MP4, and DASH manifests are rejected rather than downloaded as if they were playable media.
+- The native BitTorrent engine accepts magnet links, remote torrent URLs, and local `.torrent` files, reports live transfer progress and peer counts, and keeps fast-resume session state in private staging storage. Torrent pause/resume/cancel controls are available while the service is running; only payload files are published to Downloads.
+- HLS master playlists expose selectable variants; transport-stream media segments download concurrently using the configured thread count. Static, single-period DASH manifests support `SegmentTemplate` and `SegmentList`, selectable representations, concurrent segment downloads, and resumable completed-segment checkpoints. Dynamic or multi-period DASH, DRM, and AES-encrypted HLS are not supported.
+- Torrent search is limited to Internet Archive and does not provide live seed/leech counts. Subtitle search uses OpenSubtitles and requires the user's API key; the key remains in memory for the request and is not saved.
 - Completed files are published to Android's `Downloads` collection using MediaStore. The foreground service holds partial wake and Wi-Fi locks, applies the configured concurrency limit, and can wait for Wi-Fi when that option is enabled.
-- Search filters local download history. BitTorrent/magnet downloading, torrent-index and subtitle scraping, per-download pause/resume/cancel controls, DASH, and encrypted or fragmented HLS are not implemented.
