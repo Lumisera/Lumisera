@@ -69,6 +69,8 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.webkit:webkit:1.12.1")
+    implementation("androidx.compose.material:material-icons-extended")
     implementation(platform("androidx.compose:compose-bom:2025.02.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
@@ -92,6 +94,7 @@ val buildRustHost by tasks.registering(Exec::class) {
     workingDir = rustCoreDir
     environment("PATH", cargoPath)
     commandLine(cargoExecutable.absolutePath, "build", "--lib")
+    inputs.files(fileTree(rustCoreDir) { include("**/*.rs", "Cargo.toml", "Cargo.lock") })
     outputs.file(rustCoreDir.resolve("target/debug/liblumisera_core.so"))
 }
 
@@ -105,6 +108,8 @@ val generateUniFfiBindings by tasks.registering(Exec::class) {
         "--language", "kotlin", "--out-dir",
         bindingsDir.get().asFile.absolutePath, "--config", "uniffi.toml"
     )
+    inputs.file(rustCoreDir.resolve("uniffi.toml"))
+    inputs.file(rustCoreDir.resolve("target/debug/liblumisera_core.so"))
     outputs.dir(bindingsDir)
 }
 

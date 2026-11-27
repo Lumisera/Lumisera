@@ -64,13 +64,14 @@ class DownloadService : Service() {
         }
         val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "Download" }
         val userAgent = intent.getStringExtra(EXTRA_USER_AGENT)
+        val threads = intent.getIntExtra(EXTRA_THREADS, 8).coerceIn(1, 64)
         serviceScope.launch {
             try {
                 DownloadHistory.put(
                     this@DownloadService,
                     DownloadRecord(id, title, url, "Downloading", null, System.currentTimeMillis(), null)
                 )
-                val resultUri = fetchAndPublish(url, title, userAgent)
+                val resultUri = fetchAndPublish(url, title, userAgent, threads)
                 DownloadHistory.put(
                     this@DownloadService,
                     DownloadRecord(id, title, url, "Completed", resultUri.toString(), System.currentTimeMillis(), null)
@@ -120,7 +121,7 @@ class DownloadService : Service() {
         wifiLock = null
     }
 
-    private suspend fun fetchAndPublish(url: String, title: String, userAgent: String?): Uri {
+    private suspend fun fetchAndPublish(url: String, title: String, userAgent: String?, threads: Int): Uri {
         val workDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
             ?: throw IOException("App download storage is unavailable")
         if (!workDir.exists() && !workDir.mkdirs()) throw IOException("Cannot create download directory")
@@ -135,7 +136,7 @@ class DownloadService : Service() {
         val temporary = File(workDir, safeName)
         val path = kotlinx.coroutines.withContext(Dispatchers.IO) {
             if (isHls) downloadHls(url, temporary.absolutePath, userAgent)
-            else downloadFile(url, temporary.absolutePath, userAgent)
+            else                         downloadFile(url, temporary.absolutePath, userAgent, threads.toUInt())
         }
         val source = File(path)
         if (!source.isFile || source.length() == 0L) throw IOException("The server returned an empty file")
@@ -213,12 +214,14 @@ class DownloadService : Service() {
         private const val EXTRA_ID = "id"
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_USER_AGENT = "user_agent"
+        private const val EXTRA_THREADS = "threads"
 
-        fun enqueue(context: Context, url: String, userAgent: String? = null) {
+        fun enqueue(context: Context, url: String, userAgent: String? = null, threads: Int = 8) {
             val parsed = Uri.parse(url)
             require(parsed.scheme == "http" || parsed.scheme == "https") {
                 "Only HTTP and HTTPS links can be downloaded"
             }
+            require(threads in 1..64) { "Thread count must be between 1 and 64" }
             val title = parsed.lastPathSegment?.takeIf(String::isNotBlank) ?: "download-${System.currentTimeMillis()}"
             val id = UUID.randomUUID().toString()
             val intent = Intent(context, DownloadService::class.java)
@@ -227,6 +230,7 @@ class DownloadService : Service() {
                 .putExtra(EXTRA_ID, id)
                 .putExtra(EXTRA_TITLE, title)
                 .putExtra(EXTRA_USER_AGENT, userAgent)
+                .putExtra(EXTRA_THREADS, threads)
             androidx.core.content.ContextCompat.startForegroundService(context, intent)
         }
     }

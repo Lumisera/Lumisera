@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use reqwest::{header, Client, StatusCode};
 use thiserror::Error;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -53,14 +53,16 @@ pub fn download_file(
     url: String,
     destination: String,
     user_agent: Option<String>,
+    threads: u32,
 ) -> Result<String, CoreError> {
-    runtime()?.block_on(download(url, destination, user_agent))
+    runtime()?.block_on(download(url, destination, user_agent, threads))
 }
 
 async fn download(
     url: String,
     destination: String,
     user_agent: Option<String>,
+    threads: u32,
 ) -> Result<String, CoreError> {
     let parsed = Url::parse(&url).map_err(|error| CoreError::InvalidUrl(error.to_string()))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -76,6 +78,13 @@ async fn download(
             .map_err(|error| CoreError::File(error.to_string()))?;
     }
     let client = client(user_agent.as_deref())?;
+    if threads > 1 {
+        if let Some(size) = probe_range_support(&client, &parsed).await? {
+            if size > 1 {
+                return download_ranges(client, parsed, target, size, threads.clamp(1, 64)).await;
+            }
+        }
+    }
 
     for attempt in 0..5_u32 {
         let mut file = tokio::fs::OpenOptions::new()
@@ -185,6 +194,155 @@ pub fn download_hls(
     runtime()?.block_on(download_playlist(playlist_url, destination, user_agent))
 }
 
+async fn probe_range_support(client: &Client, url: &Url) -> Result<Option<u64>, CoreError> {
+    let response = client
+        .get(url.clone())
+        .header(header::RANGE, "bytes=0-0")
+        .send()
+        .await
+        .map_err(|error| CoreError::Download(error.to_string()))?;
+    if response.status() != StatusCode::PARTIAL_CONTENT {
+        return Ok(None);
+    }
+    let Some((start, end, total)) = parse_content_range(response.headers()) else {
+        return Ok(None);
+    };
+    if start == 0 && end == 0 && total > 0 {
+        Ok(Some(total))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn download_ranges(
+    client: Client,
+    url: Url,
+    target: PathBuf,
+    total_size: u64,
+    threads: u32,
+) -> Result<String, CoreError> {
+    let part = part_path(&target);
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| CoreError::File(error.to_string()))?;
+    }
+    let setup = tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&part)
+        .await
+        .map_err(|error| CoreError::File(error.to_string()))?;
+    setup
+        .set_len(total_size)
+        .await
+        .map_err(|error| CoreError::File(error.to_string()))?;
+    drop(setup);
+
+    let workers = u64::from(threads).min(total_size).max(1);
+    let chunk_size = total_size.div_ceil(workers);
+    let ranges = (0..workers).filter_map(|index| {
+        let start = index * chunk_size;
+        if start >= total_size {
+            return None;
+        }
+        Some((start, (start + chunk_size - 1).min(total_size - 1)))
+    });
+
+    stream::iter(ranges)
+        .map(Ok::<_, CoreError>)
+        .try_for_each_concurrent(threads as usize, |(start, end)| {
+            let client = client.clone();
+            let url = url.clone();
+            let part = part.clone();
+            async move { download_range(&client, &url, &part, start, end, total_size).await }
+        })
+        .await?;
+
+    tokio::fs::rename(&part, &target)
+        .await
+        .map_err(|error| CoreError::File(error.to_string()))?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
+async fn download_range(
+    client: &Client,
+    url: &Url,
+    part: &Path,
+    start: u64,
+    end: u64,
+    total_size: u64,
+) -> Result<(), CoreError> {
+    for attempt in 0..5_u32 {
+        let response = match client
+            .get(url.clone())
+            .header(header::RANGE, format!("bytes={start}-{end}"))
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(_) if attempt < 4 => {
+                retry_delay(attempt).await;
+                continue;
+            }
+            Err(error) => return Err(CoreError::Download(error.to_string())),
+        };
+        if response.status() != StatusCode::PARTIAL_CONTENT
+            || parse_content_range(response.headers()) != Some((start, end, total_size))
+        {
+            return Err(CoreError::Download(format!(
+                "Server returned an invalid byte range for {start}-{end}"
+            )));
+        }
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(part)
+            .await
+            .map_err(|error| CoreError::File(error.to_string()))?;
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(|error| CoreError::File(error.to_string()))?;
+        let expected = end - start + 1;
+        let mut written = 0_u64;
+        let mut body = response.bytes_stream();
+        let mut stream_error = None;
+        while let Some(item) = body.next().await {
+            match item {
+                Ok(bytes) => {
+                    if written + bytes.len() as u64 > expected {
+                        return Err(CoreError::Download("Server exceeded requested byte range".into()));
+                    }
+                    file.write_all(&bytes)
+                        .await
+                        .map_err(|error| CoreError::File(error.to_string()))?;
+                    written += bytes.len() as u64;
+                }
+                Err(error) => {
+                    stream_error = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+        file.flush()
+            .await
+            .map_err(|error| CoreError::File(error.to_string()))?;
+        drop(file);
+
+        if stream_error.is_none() && written == expected {
+            return Ok(());
+        }
+        if attempt == 4 {
+            return Err(CoreError::Download(stream_error.unwrap_or_else(|| {
+                format!("Incomplete byte range {start}-{end}: wrote {written} of {expected}")
+            })));
+        }
+        retry_delay(attempt).await;
+    }
+    Err(CoreError::Download("Range retry limit reached".into()))
+}
+
 async fn download_playlist(
     playlist_url: String,
     destination: String,
@@ -290,35 +448,20 @@ fn part_path(target: &Path) -> PathBuf {
 }
 
 fn valid_content_range(headers: &header::HeaderMap, offset: u64) -> bool {
-    let Some(value) = headers
-        .get(header::CONTENT_RANGE)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    let Some((unit, range)) = value.split_once(' ') else {
-        return false;
-    };
-    let Some((bounds, total)) = range.split_once('/') else {
-        return false;
-    };
-    let Some((start, end)) = bounds.split_once('-') else {
-        return false;
-    };
-    let (Ok(start), Ok(end)) = (start.parse::<u64>(), end.parse::<u64>()) else {
-        return false;
-    };
-    if unit != "bytes" || start != offset || end < start {
-        return false;
+    parse_content_range(headers).is_some_and(|(start, end, total)| {
+        start == offset && end >= start && end.checked_add(1) == Some(total)
+    })
+}
+
+fn parse_content_range(headers: &header::HeaderMap) -> Option<(u64, u64, u64)> {
+    let value = headers.get(header::CONTENT_RANGE)?.to_str().ok()?;
+    let (unit, range) = value.split_once(' ')?;
+    let (bounds, total) = range.split_once('/')?;
+    let (start, end) = bounds.split_once('-')?;
+    if unit != "bytes" {
+        return None;
     }
-    if let Ok(total) = total.parse::<u64>() {
-        return end.checked_add(1) == Some(total);
-    }
-    total == "*" && headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        == Some(end - start + 1)
+    Some((start.parse().ok()?, end.parse().ok()?, total.parse().ok()?))
 }
 
 async fn retry_delay(attempt: u32) {
@@ -329,7 +472,7 @@ async fn retry_delay(attempt: u32) {
 mod tests {
     use super::*;
     use std::{
-        io::{Read, Write},
+        io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
         thread,
     };
@@ -389,10 +532,71 @@ mod tests {
                 format!("http://{address}/file"),
                 target.to_string_lossy().into_owned(),
                 None,
+                1,
             ))
             .unwrap();
         server.join().unwrap();
 
+        assert_eq!(std::fs::read(result).unwrap(), b"Hello world");
+    }
+
+    #[test]
+    fn parallel_ranges_write_the_exact_final_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let content = b"Hello world";
+            for _ in 0..5 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut range = None;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("range: bytes=") {
+                        range = line
+                            .split_once('=')
+                            .and_then(|(_, value)| value.trim().parse::<String>().ok());
+                    }
+                }
+                let (start, end) = range
+                    .as_deref()
+                    .and_then(|value| value.split_once('-'))
+                    .map(|(start, end)| {
+                        (start.parse::<usize>().unwrap(), end.parse::<usize>().unwrap())
+                    })
+                    .unwrap();
+                let body = &content[start..=end];
+                write!(
+                    socket,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                    start,
+                    end,
+                    content.len()
+                )
+                .unwrap();
+                socket.write_all(body).unwrap();
+            }
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("parallel.bin");
+        let result = runtime()
+            .unwrap()
+            .block_on(download(
+                format!("http://{address}/file"),
+                target.to_string_lossy().into_owned(),
+                None,
+                4,
+            ))
+            .unwrap();
+        server.join().unwrap();
         assert_eq!(std::fs::read(result).unwrap(), b"Hello world");
     }
 }
