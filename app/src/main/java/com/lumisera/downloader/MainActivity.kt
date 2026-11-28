@@ -1321,7 +1321,11 @@ private fun BrowserScreen(
                 referer = media.referer,
                 // Pass the browser cookie captured at sniff time (falls back to same-origin cookie).
                 cookie = media.cookie ?: sameOriginCookie(url, media.referer),
-                title = Uri.parse(url).lastPathSegment ?: GrabberSniffer.fileNameFor(url, media.mimeType),
+                title = ensureProperExtension(
+                    Uri.parse(url).lastPathSegment ?: GrabberSniffer.fileNameFor(url, media.mimeType),
+                    media.mimeType,
+                    url
+                ),
                 dashRepresentationId = dashId,
                 requestId = System.nanoTime()
             )
@@ -1633,7 +1637,7 @@ private fun BrowserScreen(
                                                     cookie = CookieManager.getInstance()
                                                         .getCookie(target)
                                                         .takeIf(String::isNotBlank),
-                                                    title = fileName,
+                                                    title = ensureProperExtension(fileName, mimeType, target),
                                                     requestId = System.nanoTime()
                                                 )
                                             )
@@ -1813,7 +1817,7 @@ private fun BrowserScreen(
                                                         ?: tab.defaultUserAgent,
                                                     referer = pageUrl,
                                                     cookie = pageCookie,
-                                                    title = fileName,
+                                                    title = ensureProperExtension(fileName, mimeType, target),
                                                     requestId = System.nanoTime()
                                                 )
                                             )
@@ -2454,6 +2458,110 @@ private fun mimeTypeFor(url: String): String? {
 private fun sameOriginCookie(targetUrl: String, pageUrl: String?): String? {
     if (!isSameOrigin(targetUrl, pageUrl)) return null
     return CookieManager.getInstance().getCookie(targetUrl)?.takeIf(String::isNotBlank)
+}
+
+/** Extensions considered "real" and never to be overwritten by `application/octet-stream`. */
+private val KNOWN_EXTENSIONS = setOf(
+    "apk", "apks", "xapk", "aab",
+    "zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst",
+    "mp4", "mkv", "webm", "mov", "avi", "flv", "wmv", "m4v", "3gp", "ts", "m2ts",
+    "mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "wma",
+    "pdf", "epub", "mobi", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt",
+    "json", "xml", "html", "htm",
+    "exe", "msi", "dmg", "deb", "rpm", "iso", "img", "bin", "jar", "torrent",
+    "dat", "so"
+)
+
+/** Map a MIME type to a suggested file extension (without leading dot). */
+private fun mimeToExtension(mime: String?): String? {
+    val m = mime?.substringBefore(';')?.trim()?.lowercase() ?: return null
+    return when (m) {
+        "application/vnd.android.package-archive", "application/x-apk" -> "apk"
+        "application/zip", "application/x-zip-compressed" -> "zip"
+        "application/x-rar-compressed", "application/vnd.rar" -> "rar"
+        "application/x-7z-compressed" -> "7z"
+        "application/x-tar" -> "tar"
+        "application/gzip", "application/x-gzip" -> "gz"
+        "application/x-bzip2" -> "bz2"
+        "application/x-xz" -> "xz"
+        "application/zstd" -> "zst"
+        "video/mp4" -> "mp4"
+        "video/x-matroska" -> "mkv"
+        "video/webm" -> "webm"
+        "video/quicktime" -> "mov"
+        "video/x-msvideo" -> "avi"
+        "video/x-flv" -> "flv"
+        "audio/mpeg" -> "mp3"
+        "audio/mp4" -> "m4a"
+        "audio/aac" -> "aac"
+        "audio/flac" -> "flac"
+        "audio/ogg" -> "ogg"
+        "audio/opus" -> "opus"
+        "audio/wav" -> "wav"
+        "audio/x-ms-wma" -> "wma"
+        "application/pdf" -> "pdf"
+        "application/epub+zip" -> "epub"
+        "application/msword" -> "doc"
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> "docx"
+        "application/vnd.ms-excel" -> "xls"
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> "xlsx"
+        "application/vnd.ms-powerpoint" -> "ppt"
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> "pptx"
+        "text/plain" -> "txt"
+        "text/csv" -> "csv"
+        "application/json" -> "json"
+        "application/xml", "text/xml" -> "xml"
+        "text/html" -> "html"
+        "application/octet-stream", "binary/octet-stream" -> "bin"
+        else -> null
+    }
+}
+
+/** Returns the extension (without leading dot) of a filename, or null. */
+private fun fileExtension(name: String): String? {
+    return name.substringAfterLast('.', missingDelimiterValue = "").takeIf {
+        it.isNotBlank() && it.length <= 12 && it.all { it.isLetterOrDigit() }
+    }
+}
+
+/**
+ * Ensures [fileName] carries a sensible extension.
+ *
+ * Priority:
+ *   1. Keep any known extension already present (never downgrade `.apk` → `.bin`).
+ *   2. If [mimeType] maps to a known extension, apply it (replace `.bin` or add when missing).
+ *   3. Fall back to `.bin` only when nothing else is identifiable.
+ */
+private fun ensureProperExtension(
+    fileName: String,
+    mimeType: String?,
+    url: String
+): String {
+    val currentExt = fileExtension(fileName)
+    if (currentExt != null && currentExt in KNOWN_EXTENSIONS) {
+        return fileName
+    }
+
+    val mimeExt = mimeToExtension(mimeType)
+    if (mimeExt != null) {
+        val base = if (currentExt != null) {
+            fileName.substringBeforeLast('.')
+        } else {
+            fileName
+        }
+        return "$base.$mimeExt"
+    }
+
+    // Last resort: check URL path for a hint.
+    if (currentExt == null) {
+        val urlExt = fileExtension(url.substringBefore('?'))
+        if (urlExt != null && urlExt in KNOWN_EXTENSIONS) {
+            return "$fileName.$urlExt"
+        }
+        return "$fileName.bin"
+    }
+
+    return fileName
 }
 
 internal fun isSameOrigin(targetUrl: String, pageUrl: String?): Boolean {

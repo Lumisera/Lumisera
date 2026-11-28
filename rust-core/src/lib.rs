@@ -635,12 +635,18 @@ pub fn probe_download_metadata(
             .to_owned();
         let mut size_bytes = None;
         let mut supports_resume = false;
+        let mut content_type: Option<String> = None;
 
         let head =
             attach_same_origin_cookie(http.head(parsed.clone()), &parsed, &parsed, cookie.as_ref())
                 .send()
                 .await;
         if let Ok(response) = head {
+            content_type = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.to_owned());
             size_bytes = response
                 .content_length()
                 .filter(|length| *length > 0)
@@ -698,6 +704,11 @@ pub fn probe_download_metadata(
             }
         }
 
+        // Apply extension fix: never downgrade a known extension (e.g. .apk) to .bin
+        // just because the server responded with application/octet-stream.
+        let url_path = parsed.path();
+        file_name = ensure_proper_extension(&file_name, content_type.as_deref(), url_path);
+
         Ok(DownloadMetadata {
             file_name,
             size_bytes,
@@ -729,6 +740,120 @@ fn disposition_filename(headers: &header::HeaderMap) -> Option<String> {
         }
     }
     None
+}
+
+/// Extensions that are considered "real" file extensions and must never be
+/// overwritten by a generic `application/octet-stream` Content-Type.
+const KNOWN_EXTENSIONS: &[&str] = &[
+    "apk", "apks", "xapk", "aab",
+    "zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst",
+    "mp4", "mkv", "webm", "mov", "avi", "flv", "wmv", "m4v", "3gp", "ts", "m2ts",
+    "mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "wma",
+    "pdf", "epub", "mobi", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt",
+    "json", "xml", "html", "htm",
+    "exe", "msi", "dmg", "deb", "rpm", "iso", "img", "bin", "jar", "torrent",
+    "dat", "so",
+];
+
+/// Map an HTTP Content-Type (MIME type) to a suggested file extension.
+/// Returns the extension without a leading dot.
+fn mime_to_extension(mime: &str) -> Option<&'static str> {
+    let mime = mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase();
+    match mime.as_str() {
+        "application/vnd.android.package-archive" | "application/x-apk" => Some("apk"),
+        "application/zip" => Some("zip"),
+        "application/x-zip-compressed" => Some("zip"),
+        "application/x-rar-compressed" | "application/vnd.rar" => Some("rar"),
+        "application/x-7z-compressed" => Some("7z"),
+        "application/x-tar" => Some("tar"),
+        "application/gzip" | "application/x-gzip" => Some("gz"),
+        "application/x-bzip2" => Some("bz2"),
+        "application/x-xz" => Some("xz"),
+        "application/zstd" => Some("zst"),
+        "video/mp4" => Some("mp4"),
+        "video/x-matroska" => Some("mkv"),
+        "video/webm" => Some("webm"),
+        "video/quicktime" => Some("mov"),
+        "video/x-msvideo" => Some("avi"),
+        "video/x-flv" => Some("flv"),
+        "audio/mpeg" => Some("mp3"),
+        "audio/mp4" => Some("m4a"),
+        "audio/aac" => Some("aac"),
+        "audio/flac" => Some("flac"),
+        "audio/ogg" => Some("ogg"),
+        "audio/opus" => Some("opus"),
+        "audio/wav" => Some("wav"),
+        "audio/x-ms-wma" => Some("wma"),
+        "application/pdf" => Some("pdf"),
+        "application/epub+zip" => Some("epub"),
+        "application/msword" => Some("doc"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => Some("docx"),
+        "application/vnd.ms-excel" => Some("xls"),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => Some("xlsx"),
+        "application/vnd.ms-powerpoint" => Some("ppt"),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => Some("pptx"),
+        "text/plain" => Some("txt"),
+        "text/csv" => Some("csv"),
+        "application/json" => Some("json"),
+        "application/xml" | "text/xml" => Some("xml"),
+        "text/html" => Some("html"),
+        "application/octet-stream" => Some("bin"),
+        "binary/octet-stream" => Some("bin"),
+        _ => None,
+    }
+}
+
+/// Returns the extension (without leading dot) of a filename, or None.
+fn file_extension(file_name: &str) -> Option<&str> {
+    file_name.rsplit('.').next().filter(|ext| !ext.is_empty() && ext.len() <= 12)
+}
+
+/// Ensures `file_name` carries a sensible extension.
+///
+/// Priority:
+///   1. Keep any known extension already present in `file_name` (never downgrade `.apk` → `.bin`).
+///   2. If `mime_type` maps to a known extension, use it (replacing `.bin` or adding when missing).
+///   3. Fall back to `.bin` only when nothing else is identifiable.
+fn ensure_proper_extension(
+    file_name: &str,
+    mime_type: Option<&str>,
+    url_path: &str,
+) -> String {
+    // If the name already ends with a known extension, preserve it as-is.
+    if let Some(ext) = file_extension(file_name) {
+        if KNOWN_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
+            return file_name.to_owned();
+        }
+    }
+
+    // If the MIME type maps to a known extension, apply it.
+    if let Some(mime) = mime_type.filter(|m| !m.trim().is_empty()) {
+        if let Some(ext) = mime_to_extension(mime) {
+            let has_ext = file_extension(file_name).is_some();
+            let base = if has_ext {
+                // Replace an unknown/generic extension (e.g. .bin) with the MIME-derived one.
+                match file_name.rfind('.') {
+                    Some(dot) => file_name[..dot].to_owned(),
+                    None => file_name.to_owned(),
+                }
+            } else {
+                file_name.to_owned()
+            };
+            return format!("{base}.{ext}");
+        }
+    }
+
+    // Last resort: if no extension at all, check the URL path for a hint.
+    if file_extension(file_name).is_none() {
+        if let Some(url_ext) = file_extension(url_path) {
+            if KNOWN_EXTENSIONS.contains(&url_ext.to_ascii_lowercase().as_str()) {
+                return format!("{file_name}.{url_ext}");
+            }
+        }
+        return format!("{file_name}.bin");
+    }
+
+    file_name.to_owned()
 }
 
 fn standard_headers() -> header::HeaderMap {
