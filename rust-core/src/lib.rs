@@ -38,6 +38,8 @@ pub struct DownloadProgress {
     pub download_speed_bytes_per_second: u64,
     pub upload_speed_bytes_per_second: u64,
     pub peer_count: u32,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
     pub state: String,
 }
 
@@ -100,6 +102,8 @@ impl DownloadTask {
                 download_speed_bytes_per_second: 0,
                 upload_speed_bytes_per_second: 0,
                 peer_count: 0,
+                downloaded_bytes: 0,
+                total_bytes: None,
                 state: "Downloading".into(),
             }),
         }
@@ -142,6 +146,8 @@ impl DownloadTask {
         download_speed_bytes_per_second: u64,
         upload_speed_bytes_per_second: u64,
         peer_count: u32,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
     ) {
         let mut progress = self
             .progress
@@ -151,6 +157,37 @@ impl DownloadTask {
         progress.download_speed_bytes_per_second = download_speed_bytes_per_second;
         progress.upload_speed_bytes_per_second = upload_speed_bytes_per_second;
         progress.peer_count = peer_count;
+        progress.downloaded_bytes = downloaded_bytes;
+        progress.total_bytes = total_bytes;
+    }
+}
+
+struct SpeedSampler {
+    last_sample_bytes: u64,
+    last_sample_instant: Instant,
+    smoothed_rate: f64,
+}
+
+impl SpeedSampler {
+    fn new() -> Self {
+        Self {
+            last_sample_bytes: 0,
+            last_sample_instant: Instant::now(),
+            smoothed_rate: 0.0,
+        }
+    }
+
+    fn sample(&mut self, received_bytes: u64, now: Instant) -> u64 {
+        let elapsed = now.duration_since(self.last_sample_instant).as_secs_f64();
+        if elapsed < 0.3 {
+            return self.smoothed_rate as u64;
+        }
+        let interval_bytes = received_bytes.saturating_sub(self.last_sample_bytes);
+        let instant_rate = interval_bytes as f64 / elapsed;
+        self.smoothed_rate = 0.7 * instant_rate + 0.3 * self.smoothed_rate;
+        self.last_sample_bytes = received_bytes;
+        self.last_sample_instant = now;
+        self.smoothed_rate as u64
     }
 }
 
@@ -589,61 +626,62 @@ pub fn probe_download_metadata(
             .to_owned();
         let mut size_bytes = None;
         let mut supports_resume = false;
-        let mut got_response = false;
 
-        let head = attach_same_origin_cookie(
-            http.head(parsed.clone()),
-            &parsed,
-            &parsed,
-            cookie.as_ref(),
-        )
-        .send()
-        .await;
+        let head =
+            attach_same_origin_cookie(http.head(parsed.clone()), &parsed, &parsed, cookie.as_ref())
+                .send()
+                .await;
         if let Ok(response) = head {
-            got_response = true;
             size_bytes = response
                 .content_length()
+                .filter(|length| *length > 0)
                 .and_then(|length| i64::try_from(length).ok());
             supports_resume = response
                 .headers()
                 .get(header::ACCEPT_RANGES)
                 .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.split(',').any(|part| part.trim().eq_ignore_ascii_case("bytes")));
+                .is_some_and(|value| {
+                    value
+                        .split(',')
+                        .any(|part| part.trim().eq_ignore_ascii_case("bytes"))
+                });
             if let Some(name) = disposition_filename(response.headers()) {
                 file_name = name;
             }
         }
 
-        if !got_response || !supports_resume || size_bytes.is_none() {
+        if !supports_resume || size_bytes.is_none() {
             let range = attach_same_origin_cookie(
                 http.get(parsed.clone()).header(header::RANGE, "bytes=0-0"),
                 &parsed,
                 &parsed,
                 cookie.as_ref(),
             )
+            .header(header::ACCEPT_ENCODING, "identity")
             .send()
             .await
             .map_err(|error| CoreError::Download(error.to_string()))?;
-            got_response = true;
             supports_resume = range.status() == StatusCode::PARTIAL_CONTENT
                 || range
                     .headers()
                     .get(header::ACCEPT_RANGES)
                     .and_then(|value| value.to_str().ok())
                     .is_some_and(|value| {
-                        value.split(',').any(|part| part.trim().eq_ignore_ascii_case("bytes"))
+                        value
+                            .split(',')
+                            .any(|part| part.trim().eq_ignore_ascii_case("bytes"))
                     });
-            if let Some(total) = range
-                .headers()
-                .get(header::CONTENT_RANGE)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.rsplit('/').next())
-                .and_then(|value| value.parse::<i64>().ok())
+            if let Some(total) = parse_content_range_total(range.headers())
+                .and_then(|total| i64::try_from(total).ok())
             {
                 size_bytes = Some(total);
-            } else if size_bytes.is_none() && range.status() != StatusCode::PARTIAL_CONTENT {
+            } else if size_bytes.is_none()
+                && range.status() != StatusCode::PARTIAL_CONTENT
+                && range.status() != StatusCode::RANGE_NOT_SATISFIABLE
+            {
                 size_bytes = range
                     .content_length()
+                    .filter(|length| *length > 0)
                     .and_then(|length| i64::try_from(length).ok());
             }
             if let Some(name) = disposition_filename(range.headers()) {
@@ -651,9 +689,6 @@ pub fn probe_download_metadata(
             }
         }
 
-        if !got_response {
-            return Err(CoreError::Download("Metadata probe received no response".into()));
-        }
         Ok(DownloadMetadata {
             file_name,
             size_bytes,
@@ -663,20 +698,19 @@ pub fn probe_download_metadata(
 }
 
 fn disposition_filename(headers: &header::HeaderMap) -> Option<String> {
-    let value = headers
-        .get(header::CONTENT_DISPOSITION)?
-        .to_str()
-        .ok()?;
+    let value = headers.get(header::CONTENT_DISPOSITION)?.to_str().ok()?;
     for parameter in value.split(';').map(str::trim) {
         let Some((key, raw_value)) = parameter.split_once('=') else {
             continue;
         };
         if key.eq_ignore_ascii_case("filename*") {
-            let encoded = raw_value.trim_matches('"').split("''").nth(1).unwrap_or(raw_value);
-            if let Some((_, decoded)) = url::form_urlencoded::parse(
-                format!("name={encoded}").as_bytes(),
-            )
-            .next()
+            let encoded = raw_value
+                .trim_matches('"')
+                .split("''")
+                .nth(1)
+                .unwrap_or(raw_value);
+            if let Some((_, decoded)) =
+                url::form_urlencoded::parse(format!("name={encoded}").as_bytes()).next()
             {
                 return Some(decoded.into_owned());
             }
@@ -1266,6 +1300,8 @@ async fn download_torrent_inner(
             download_speed,
             upload_speed,
             peers,
+            stats.progress_bytes,
+            (stats.total_bytes > 0).then_some(stats.total_bytes),
         );
         tokio::select! {
             result = &mut completion => {
@@ -1388,17 +1424,36 @@ async fn download(
             .map_err(|error| CoreError::Download(error.to_string()))?;
         let last_modified = response_last_modified(response.headers());
         let expected = response.content_length().map(|length| length + offset);
-        let started = Instant::now();
         file.seek(std::io::SeekFrom::Start(offset))
             .await
             .map_err(|error| CoreError::File(error.to_string()))?;
         let mut received = offset;
         let mut body = response.bytes_stream();
         let mut stream_error = None;
+        let mut sampler = SpeedSampler::new();
+        let mut sample_interval = tokio::time::interval(Duration::from_millis(300));
+        sample_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        sample_interval.tick().await;
         loop {
-            let Some(item) = next_stream_item(&mut body, &task).await? else {
-                break;
+            let item = tokio::select! {
+                item = next_stream_item(&mut body, &task) => item?,
+                _ = sample_interval.tick() => {
+                    let speed = sampler.sample(received - offset, Instant::now());
+                    let percent = expected
+                        .filter(|total| *total > 0)
+                        .map_or(0.0, |total| received as f64 * 100.0 / total as f64);
+                    task.update_transfer_stats(
+                        percent,
+                        speed,
+                        0,
+                        0,
+                        received,
+                        expected.filter(|total| *total > 0),
+                    );
+                    continue;
+                }
             };
+            let Some(item) = item else { break };
             match item {
                 Ok(bytes) => {
                     if let Some(limiter) = &speed_limiter {
@@ -1408,15 +1463,17 @@ async fn download(
                         return Err(CoreError::File(error.to_string()));
                     }
                     received += bytes.len() as u64;
+                    let speed = sampler.sample(received - offset, Instant::now());
                     let percent = expected
                         .filter(|total| *total > 0)
                         .map_or(0.0, |total| received as f64 * 100.0 / total as f64);
-                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
                     task.update_transfer_stats(
                         percent,
-                        ((received - offset) as f64 / elapsed) as u64,
+                        speed,
                         0,
                         0,
+                        received,
+                        expected.filter(|total| *total > 0),
                     );
                 }
                 Err(error) => {
@@ -1585,6 +1642,8 @@ async fn download_ranges(
         next_lease_id: 0,
         notify: Arc::new(Notify::new()),
     }));
+    let speed_sampler = Arc::new(std::sync::Mutex::new(SpeedSampler::new()));
+    let network_received_bytes = Arc::new(AtomicU64::new(0));
     let worker_count = threads.clamp(1, 64) as usize;
     stream::iter(0..worker_count)
         .map(Ok::<_, CoreError>)
@@ -1596,6 +1655,8 @@ async fn download_ranges(
             let cookie = cookie.clone();
             let task = task.clone();
             let scheduler = scheduler.clone();
+            let speed_sampler = speed_sampler.clone();
+            let network_received_bytes = network_received_bytes.clone();
             async move {
                 loop {
                     if !wait_for_worker(&scheduler, worker_index).await {
@@ -1641,6 +1702,8 @@ async fn download_ranges(
                                     lease_id,
                                     cancellation,
                                     scheduler: scheduler.clone(),
+                                    speed_sampler: speed_sampler.clone(),
+                                    network_received_bytes: network_received_bytes.clone(),
                                 },
                                 start,
                                 end,
@@ -1789,6 +1852,8 @@ struct RangeTransfer<'a> {
     lease_id: u64,
     cancellation: CancellationToken,
     scheduler: Arc<Mutex<RangeScheduler>>,
+    speed_sampler: Arc<std::sync::Mutex<SpeedSampler>>,
+    network_received_bytes: Arc<AtomicU64>,
 }
 
 async fn download_range(
@@ -1808,6 +1873,8 @@ async fn download_range(
         lease_id,
         cancellation,
         scheduler,
+        speed_sampler,
+        network_received_bytes,
     } = transfer;
     for attempt in 0..5_u32 {
         task.wait_until_running().await?;
@@ -1874,7 +1941,6 @@ async fn download_range(
             .map_err(|error| CoreError::File(error.to_string()))?;
         let expected = range_length;
         let mut written = completed_bytes;
-        let started = Instant::now();
         let mut body = response.bytes_stream();
         let mut stream_error = None;
         loop {
@@ -1913,6 +1979,13 @@ async fn download_range(
                         .await
                         .map_err(|error| CoreError::File(error.to_string()))?;
                     written += bytes.len() as u64;
+                    let network_received = network_received_bytes
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed)
+                        + bytes.len() as u64;
+                    let speed = speed_sampler
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .sample(network_received, Instant::now());
                     file.sync_data()
                         .await
                         .map_err(|error| CoreError::File(error.to_string()))?;
@@ -1928,12 +2001,13 @@ async fn download_range(
                         .iter()
                         .map(|range| range.offset)
                         .sum::<u64>();
-                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
                     task.update_transfer_stats(
                         downloaded as f64 * 100.0 / total_size as f64,
-                        (bytes.len() as f64 / elapsed) as u64,
+                        speed,
                         0,
                         0,
+                        downloaded,
+                        Some(total_size),
                     );
                 }
                 Err(error) => {
@@ -2731,10 +2805,10 @@ async fn download_dash_inner(
                         downloaded_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
                         let percent =
                             completed.load(Ordering::Relaxed) as f64 * 100.0 / segment_count as f64;
-                        let speed = (downloaded_bytes.load(Ordering::Relaxed) as f64
-                            / started.elapsed().as_secs_f64().max(0.001))
-                            as u64;
-                        task.update_transfer_stats(percent, speed, 0, 0);
+                        let downloaded = downloaded_bytes.load(Ordering::Relaxed);
+                        let speed =
+                            (downloaded as f64 / started.elapsed().as_secs_f64().max(0.001)) as u64;
+                        task.update_transfer_stats(percent, speed, 0, 0, downloaded, None);
                     }
                     output
                         .sync_all()
@@ -2753,6 +2827,8 @@ async fn download_dash_inner(
                         speed,
                         0,
                         0,
+                        downloaded_bytes.load(Ordering::Relaxed),
+                        None,
                     );
                     Ok::<_, CoreError>((index, path))
                 }
@@ -2776,7 +2852,14 @@ async fn download_dash_inner(
             .await
             .map_err(|error| CoreError::File(error.to_string()))?;
         let _ = tokio::fs::remove_file(path).await;
-        task.update_transfer_stats((index + 1) as f64 * 100.0 / segment_count as f64, 0, 0, 0);
+        task.update_transfer_stats(
+            (index + 1) as f64 * 100.0 / segment_count as f64,
+            0,
+            0,
+            0,
+            0,
+            None,
+        );
     }
     output
         .sync_all()
@@ -3178,6 +3261,10 @@ fn parse_content_range(headers: &header::HeaderMap) -> Option<(u64, u64, u64)> {
     Some((start.parse().ok()?, end.parse().ok()?, total.parse().ok()?))
 }
 
+fn parse_content_range_total(headers: &header::HeaderMap) -> Option<u64> {
+    parse_content_range(headers).map(|(_, _, total)| total)
+}
+
 async fn retry_delay(attempt: u32) {
     tokio::time::sleep(Duration::from_millis(250 * 2_u64.pow(attempt.min(4)))).await;
 }
@@ -3252,6 +3339,77 @@ mod tests {
     };
 
     #[test]
+    fn speed_sampler_tracks_recent_rates_and_decays_when_idle() {
+        let start = Instant::now();
+        let mut sampler = SpeedSampler::new();
+        assert_eq!(
+            sampler.sample(1_000, start + Duration::from_millis(500)),
+            1_400
+        );
+        assert_eq!(sampler.sample(2_000, start + Duration::from_secs(1)), 1_820);
+        assert_eq!(
+            sampler.sample(2_000, start + Duration::from_millis(1_500)),
+            546
+        );
+    }
+
+    #[test]
+    fn parses_total_size_from_content_range() {
+        let headers = header::HeaderMap::from_iter([(
+            header::CONTENT_RANGE,
+            "bytes 0-0/68419584".parse().unwrap(),
+        )]);
+        assert_eq!(parse_content_range_total(&headers), Some(68_419_584));
+
+        let invalid = header::HeaderMap::from_iter([(
+            header::CONTENT_RANGE,
+            "bytes */68419584".parse().unwrap(),
+        )]);
+        assert_eq!(parse_content_range_total(&invalid), None);
+    }
+
+    #[test]
+    fn probes_size_with_range_when_head_omits_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for index in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    request.push_str(&line);
+                }
+                if index == 0 {
+                    assert!(request.starts_with("HEAD /asset.bin "));
+                    write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    assert!(request.starts_with("GET /asset.bin "));
+                    assert!(request.to_ascii_lowercase().contains("range: bytes=0-0"));
+                    write!(
+                        socket,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/68419584\r\nContent-Length: 1\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\nx"
+                    )
+                    .unwrap();
+                }
+            }
+        });
+
+        let metadata =
+            probe_download_metadata(format!("http://{address}/asset.bin"), None, None, None)
+                .unwrap();
+        server.join().unwrap();
+        assert_eq!(metadata.file_name, "asset.bin");
+        assert_eq!(metadata.size_bytes, Some(68_419_584));
+        assert!(metadata.supports_resume);
+    }
+
+    #[test]
     fn parses_content_disposition_filename_parameters() {
         let mut headers = header::HeaderMap::new();
         headers.insert(
@@ -3260,7 +3418,10 @@ mod tests {
                 "attachment; creation-date=now; filename*=UTF-8''my%20file.zip",
             ),
         );
-        assert_eq!(disposition_filename(&headers).as_deref(), Some("my file.zip"));
+        assert_eq!(
+            disposition_filename(&headers).as_deref(),
+            Some("my file.zip")
+        );
 
         headers.insert(
             header::CONTENT_DISPOSITION,

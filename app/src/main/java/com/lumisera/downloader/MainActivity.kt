@@ -1,4 +1,7 @@
 package com.lumisera.downloader
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -55,6 +58,8 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.animation.animateContentSize
@@ -89,6 +94,7 @@ import androidx.compose.material.icons.rounded.Brightness4
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.FindInPage
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
@@ -128,6 +134,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
@@ -162,6 +169,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.compose.animation.core.spring
@@ -656,7 +664,7 @@ private fun DownloadsScreen(
             records = DownloadHistory.all(context)
             val speed = records.filter { it.state == "Downloading" }
                 .sumOf { record -> getDownloadProgress(record.id)?.downloadSpeedBytesPerSecond ?: 0uL }
-            liveSpeed = (speed / 1024uL).toString()
+            liveSpeed = formatTransferSpeed(speed)
             kotlinx.coroutines.delay(1_000)
         }
     }
@@ -699,7 +707,7 @@ private fun DownloadsScreen(
                     }
                 }
                 Text(
-                    "↓ $liveSpeed KB/s",
+                    "↓ $liveSpeed",
                     color = Accent,
                     style = MaterialTheme.typography.labelLarge,
                     modifier = Modifier.glassPanel(CircleShape).padding(horizontal = 14.dp, vertical = 8.dp)
@@ -827,6 +835,7 @@ private fun DownloadsScreen(
         val destinationCategory = selectedCategoryId?.let { id ->
             settings.categoryRules.firstOrNull { it.id == id }
         } ?: automaticCategory
+        val dialogCategoryOrder = listOf("programs", "video", "audio", "archives", "documents", "images")
         val destinationPath = listOf(dialogBasePath, destinationCategory?.subfolder)
             .filterNotNull().filter(String::isNotBlank).joinToString("/")
         val freeBytes = runCatching {
@@ -876,48 +885,116 @@ private fun DownloadsScreen(
             }
         }
 
-        AlertDialog(
+        Dialog(
             onDismissRequest = ::dismissDialog,
-            modifier = Modifier.animateContentSize(
-                animationSpec = spring(dampingRatio = 0.76f, stiffness = 380f)
-            ),
-            title = { Text(if (pendingTorrentUri != null) "Add torrent" else "Download File") },
-            text = {
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth(0.92f)
+                    .widthIn(max = 440.dp)
+                    .heightIn(max = 760.dp)
+                    .clip(RoundedCornerShape(28.dp))
+                    .background(GlassSurface)
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (pendingTorrentUri != null) "Add torrent" else "Download File",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = InkPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (extension != null) {
+                        Text(
+                            extension,
+                            modifier = Modifier.glassPanel(CircleShape)
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            color = Accent,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
                 Column(
-                    Modifier.heightIn(max = 600.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     OutlinedTextField(
-                        value = url,
-                        onValueChange = {
-                            url = it
-                            pendingTorrentUri = null
-                            requestHeaders = null
-                        },
+                        value = saveAs,
+                        onValueChange = { saveAs = it },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("URL") },
-                        minLines = 2,
-                        maxLines = 4
+                        label = { Text("Save as") },
+                        singleLine = true
                     )
-                    Row {
-                        IconButton(onClick = {
-                            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
-                                ClipData.newPlainText("Download URL", url)
-                            )
-                        }, enabled = url.isNotBlank()) {
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Size: ${
+                                if (probeLoading) "Calculating..."
+                                else downloadProbe?.sizeBytes?.let(::formatExactBytes) ?: "Unavailable"
+                            }",
+                            color = InkPrimary,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        val resume = downloadProbe?.supportsResume
+                        Text(
+                            "Resume: ${if (resume == true) "Yes" else if (resume == false) "No" else "Unknown"}",
+                            modifier = Modifier.glassPanel(CircleShape)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            color = if (resume == true) Color(0xFF047857) else Color(0xFFB45309),
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        Text(
+                            "${freeBytes?.let(::formatExactBytes) ?: "Storage unavailable"} free",
+                            color = InkSecondary,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = url,
+                            onValueChange = {
+                                url = it
+                                pendingTorrentUri = null
+                                requestHeaders = null
+                            },
+                            modifier = Modifier.weight(1f),
+                            placeholder = { Text("URL", maxLines = 1) },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodySmall
+                        )
+                        IconButton(
+                            onClick = {
+                                context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
+                                    ClipData.newPlainText("Download URL", url)
+                                )
+                            },
+                            enabled = url.isNotBlank()
+                        ) {
                             Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy URL")
                         }
-                        IconButton(onClick = {
-                            context.startActivity(
-                                Intent.createChooser(
-                                    Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url),
-                                    "Share download URL"
+                        IconButton(
+                            onClick = {
+                                context.startActivity(
+                                    Intent.createChooser(
+                                        Intent(Intent.ACTION_SEND).setType("text/plain")
+                                            .putExtra(Intent.EXTRA_TEXT, url),
+                                        "Share download URL"
+                                    )
                                 )
-                            )
-                        }, enabled = url.isNotBlank()) {
+                            },
+                            enabled = url.isNotBlank()
+                        ) {
                             Icon(Icons.Rounded.Share, contentDescription = "Share URL")
                         }
-                        TextButton(onClick = {
+                        IconButton(onClick = {
                             val clipboard = context.getSystemService(ClipboardManager::class.java)
                             url = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
                                 ?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
@@ -926,59 +1003,39 @@ private fun DownloadsScreen(
                             refererText = ""
                             userAgentText = ""
                             cookieText = ""
-                        }) { Text("Paste") }
-                        TextButton(onClick = {
-                            dismissDialog()
-                            torrentPicker.launch("application/x-bittorrent")
-                        }) { Text("Choose torrent") }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = saveAs,
-                            onValueChange = { saveAs = it },
-                            modifier = Modifier.weight(1f),
-                            label = { Text("Save as") },
-                            singleLine = true
-                        )
-                        if (extension != null) {
-                            Text(
-                                extension,
-                                modifier = Modifier.padding(start = 8.dp).glassPanel(CircleShape)
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                color = Accent,
-                                style = MaterialTheme.typography.labelLarge
-                            )
+                        }) {
+                            Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste URL")
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            if (probeLoading) "Checking file…" else downloadProbe?.sizeBytes?.let(::formatExactBytes)
-                                ?: "Size unavailable",
-                            color = InkPrimary
-                        )
-                        val resume = downloadProbe?.supportsResume
-                        Text(
-                            "Resume: ${if (resume == true) "Yes" else if (resume == false) "No" else "Unknown"}",
-                            modifier = Modifier.glassPanel(CircleShape).padding(horizontal = 10.dp, vertical = 6.dp),
-                            color = if (resume == true) Color(0xFF047857) else Color(0xFFB45309),
-                            style = MaterialTheme.typography.labelMedium
-                        )
-                    }
-                    Text(
-                        "${freeBytes?.let(::formatExactBytes) ?: "Storage unavailable"} free on device",
-                        color = InkSecondary,
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    TextButton(
+                        onClick = {
+                            dismissDialog()
+                            torrentPicker.launch("application/x-bittorrent")
+                        }
+                    ) { Text("Choose torrent file", maxLines = 1) }
                     TextButton(onClick = { headersExpanded = !headersExpanded }) {
                         Text(if (headersExpanded) "Hide Referrer / Headers" else "Referrer / Headers")
                         Icon(Icons.Rounded.ExpandMore, contentDescription = null)
                     }
                     if (headersExpanded) {
-                        OutlinedTextField(refererText, { refererText = it }, label = { Text("Referrer") }, singleLine = true)
-                        OutlinedTextField(userAgentText, { userAgentText = it }, label = { Text("User-Agent") }, singleLine = true)
-                        OutlinedTextField(cookieText, { cookieText = it }, label = { Text("Cookie") }, singleLine = true)
+                        OutlinedTextField(
+                            refererText, { refererText = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("Referrer") }, singleLine = true
+                        )
+                        OutlinedTextField(
+                            userAgentText, { userAgentText = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("User-Agent") }, singleLine = true
+                        )
+                        OutlinedTextField(
+                            cookieText, { cookieText = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("Cookie") }, singleLine = true
+                        )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Folder, contentDescription = null, tint = Accent)
                         Text("Destination", color = InkPrimary, modifier = Modifier.weight(1f))
                         IconButton(onClick = {
                             categoryFolderPicker.launch(
@@ -990,29 +1047,38 @@ private fun DownloadsScreen(
                     }
                     Text(
                         "/storage/emulated/0/$destinationPath",
+                        modifier = Modifier.fillMaxWidth().glassPanel(RoundedCornerShape(14.dp))
+                            .padding(12.dp),
                         color = Accent,
-                        style = MaterialTheme.typography.bodySmall
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         item {
                             FilterChip(
                                 selected = selectedCategoryId == null,
                                 onClick = { selectedCategoryId = null },
-                                label = { Text("Auto") }
+                                label = { Text("Auto", maxLines = 1) }
                             )
                         }
-                        items(settings.categoryRules) { rule ->
+                        items(dialogCategoryOrder.mapNotNull { id ->
+                            settings.categoryRules.firstOrNull { it.id == id }
+                        }) { rule ->
                             FilterChip(
                                 selected = selectedCategoryId == rule.id ||
                                     (selectedCategoryId == null && automaticCategory?.id == rule.id),
                                 onClick = { selectedCategoryId = rule.id },
-                                label = { Text(rule.name) }
+                                label = { Text(rule.name, maxLines = 1) }
                             )
                         }
                     }
-                    SettingsToggle("Wi-Fi only", wifiOnly) { wifiOnly = it }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Connections: ${threadCount.toInt()}", color = InkPrimary)
+                        Text("Wi-Fi only", color = InkPrimary, modifier = Modifier.weight(1f))
+                        Switch(checked = wifiOnly, onCheckedChange = { wifiOnly = it })
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Connections", color = InkPrimary)
                         Slider(
                             value = threadCount,
                             onValueChange = { threadCount = it },
@@ -1020,27 +1086,43 @@ private fun DownloadsScreen(
                             steps = 62,
                             modifier = Modifier.weight(1f)
                         )
+                        Text(
+                            threadCount.toInt().toString(),
+                            color = Accent,
+                            style = MaterialTheme.typography.labelLarge
+                        )
                     }
                 }
-            },
-            confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(modifier = Modifier.liquidPress(), onClick = { enqueueFromDialog(true) }) {
-                        Text("Add (Queue paused)")
-                    }
-                    TextButton(modifier = Modifier.liquidPress(), onClick = ::dismissDialog) { Text("Cancel") }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        modifier = Modifier.height(44.dp),
+                        onClick = ::dismissDialog
+                    ) { Text("Cancel", maxLines = 1) }
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f).height(44.dp),
+                        onClick = { enqueueFromDialog(true) },
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 8.dp,
+                            vertical = 0.dp
+                        )
+                    ) { Text("Queue", maxLines = 1) }
                     Button(
-                        modifier = Modifier.liquidPress(),
+                        modifier = Modifier.widthIn(min = 104.dp).height(44.dp),
                         onClick = { enqueueFromDialog(false) },
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentBright, contentColor = Color.White)
-                    ) { Text("Start") }
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AccentBright,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text("Start", maxLines = 1, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                    }
                 }
-            },
-            dismissButton = {},
-            containerColor = GlassSurface,
-            titleContentColor = InkPrimary,
-            textContentColor = InkPrimary
-        )
+            }
+        }
     }
 }
 
@@ -1071,8 +1153,27 @@ private fun DownloadCard(
                 trackColor = InkPrimary.copy(alpha = 0.18f)
             )
             val stats = nativeProgress!!
+            val isHttp = record.url.startsWith("http://", true) ||
+                record.url.startsWith("https://", true)
+            val totalBytes = stats.totalBytes?.takeIf { it > 0uL }
+            val remainingBytes = totalBytes?.minus(stats.downloadedBytes.coerceAtMost(totalBytes))
+            val eta = remainingBytes?.takeIf { stats.downloadSpeedBytesPerSecond > 0uL }
+                ?.let { formatTimeRemaining(it, stats.downloadSpeedBytesPerSecond) }
             Text(
-                "${stats.percent.toInt()}% · ↓ ${stats.downloadSpeedBytesPerSecond / 1024uL} KB/s · ↑ ${stats.uploadSpeedBytesPerSecond / 1024uL} KB/s · ${stats.peerCount} peers",
+                if (isHttp) {
+                    buildString {
+                        append(stats.percent.toInt()).append("% · ")
+                        if (totalBytes != null) {
+                            append(formatBytes(stats.downloadedBytes)).append(" / ")
+                                .append(formatBytes(totalBytes)).append(" · ")
+                        }
+                        append(formatTransferSpeed(stats.downloadSpeedBytesPerSecond))
+                        if (eta != null) append(" · ").append(eta)
+                    }
+                } else {
+                    "${stats.percent.toInt()}% · ↓ ${formatTransferSpeed(stats.downloadSpeedBytesPerSecond)} · " +
+                        "↑ ${formatTransferSpeed(stats.uploadSpeedBytesPerSecond)} · ${stats.peerCount} peers"
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = InkPrimary.copy(alpha = 0.82f)
             )
@@ -3287,6 +3388,23 @@ private fun formatBytes(size: ULong): String {
         unit++
     }
     return "%.1f %s".format(amount, units[unit])
+}
+
+private fun formatTransferSpeed(bytesPerSecond: ULong): String =
+    if (bytesPerSecond >= 1_048_576uL) {
+        "%.2f MB/s".format(java.util.Locale.US, bytesPerSecond.toDouble() / 1_048_576.0)
+    } else {
+        "%.0f KB/s".format(java.util.Locale.US, bytesPerSecond.toDouble() / 1_024.0)
+    }
+
+private fun formatTimeRemaining(bytes: ULong, bytesPerSecond: ULong): String {
+    val seconds = kotlin.math.ceil(bytes.toDouble() / bytesPerSecond.toDouble())
+        .toLong().coerceAtLeast(1)
+    return when {
+        seconds < 60 -> "${seconds}s left"
+        seconds < 3_600 -> "${seconds / 60}m ${seconds % 60}s left"
+        else -> "${seconds / 3_600}h ${(seconds % 3_600) / 60}m left"
+    }
 }
 
 private data class DownloadProbe(val fileName: String, val sizeBytes: Long?, val supportsResume: Boolean)
