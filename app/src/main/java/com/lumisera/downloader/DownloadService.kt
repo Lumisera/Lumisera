@@ -118,12 +118,24 @@ class DownloadService : Service() {
                 val stoppedNatively = cancelDownload(id)
                 if (!stoppedNatively) jobs[id]?.cancel()
                 updateState(id, "Cancelled")
+                return START_STICKY
+            }
+            ACTION_EXIT -> {
+                exit(this)
                 return START_NOT_STICKY
+            }
+            ACTION_START_ALL -> {
+                startAll(this)
+                return START_STICKY
+            }
+            ACTION_STOP_ALL -> {
+                stopAll(this)
+                return START_STICKY
             }
             ACTION_DOWNLOAD -> Unit
             else -> {
-                stopSelf(startId)
-                return START_NOT_STICKY
+                // Unknown action: keep the service alive in idle state rather than stopping.
+                return START_STICKY
             }
         }
         if (id.isNullOrBlank()) {
@@ -239,8 +251,10 @@ class DownloadService : Service() {
                 if (acquiredSlot) runningJobs.decrementAndGet()
                 if (activeJobs.decrementAndGet() == 0) {
                     releaseLocks()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    // Keep the service alive and show an idle/standby state instead of stopping.
+                    // The service only stops when the user taps EXIT on the notification.
+                    getSystemService(NotificationManager::class.java)
+                        ?.notify(NOTIFICATION_ID, notification("Idle — no active downloads"))
                 }
             }
         }
@@ -592,19 +606,40 @@ class DownloadService : Service() {
     }
 
     private fun notification(message: String): Notification {
-        val pending = PendingIntent.getActivity(
+        val contentPending = PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopAllPending = PendingIntent.getService(
+            this,
+            0,
+            Intent(this, DownloadService::class.java).setAction(ACTION_STOP_ALL),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val startAllPending = PendingIntent.getService(
+            this,
+            0,
+            Intent(this, DownloadService::class.java).setAction(ACTION_START_ALL),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val exitPending = PendingIntent.getService(
+            this,
+            0,
+            Intent(this, DownloadService::class.java).setAction(ACTION_EXIT),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle("Lumisera Downloads")
             .setContentText(message)
-            .setContentIntent(pending)
-            .setOngoing(false)
+            .setContentIntent(contentPending)
+            .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .addAction(android.R.drawable.ic_media_pause, "Stop All", stopAllPending)
+            .addAction(android.R.drawable.ic_media_play, "Start All", startAllPending)
+            .addAction(android.R.drawable.ic_delete, "Exit", exitPending)
             .build()
     }
 
@@ -627,6 +662,9 @@ class DownloadService : Service() {
         private const val ACTION_PAUSE = "com.lumisera.downloader.PAUSE"
         private const val ACTION_RESUME = "com.lumisera.downloader.RESUME"
         private const val ACTION_CANCEL = "com.lumisera.downloader.CANCEL"
+        const val ACTION_EXIT = "com.lumisera.downloader.EXIT"
+        const val ACTION_START_ALL = "com.lumisera.downloader.START_ALL"
+        const val ACTION_STOP_ALL = "com.lumisera.downloader.STOP_ALL"
         private const val EXTRA_URL = "url"
         private const val EXTRA_ID = "id"
         private const val EXTRA_TITLE = "title"
@@ -736,6 +774,40 @@ class DownloadService : Service() {
         fun pause(context: Context, id: String) = sendControl(context, ACTION_PAUSE, id)
         fun resume(context: Context, id: String) = sendControl(context, ACTION_RESUME, id)
         fun cancel(context: Context, id: String) = sendControl(context, ACTION_CANCEL, id)
+
+        /** Stops the foreground service and clears all running download jobs. */
+        fun exit(context: Context) {
+            stopAll(context)
+            context.getSystemService(NotificationManager::class.java)
+                ?.cancel(NOTIFICATION_ID)
+            context.stopService(Intent(context, DownloadService::class.java))
+        }
+
+        /** (Re)starts every download that is currently Paused or Queued. */
+        fun startAll(context: Context) {
+            val records = DownloadHistory.all(context)
+                .filter { it.state == "Paused" || it.state == "Queued" }
+            for (record in records) {
+                when {
+                    record.url.startsWith("magnet:", ignoreCase = true) ->
+                        enqueue(context, record.url, id = record.id, title = record.title)
+                    record.url.startsWith("http://", true) ||
+                        record.url.startsWith("https://", true) ->
+                        enqueue(context, record.url, id = record.id, title = record.title)
+                    File(record.url).isFile ->
+                        enqueueTorrent(context, record.url, id = record.id, title = record.title)
+                }
+            }
+        }
+
+        /** Pauses/cancels every active download cleanly without killing the service. */
+        fun stopAll(context: Context) {
+            val records = DownloadHistory.all(context)
+                .filter { it.state in setOf("Downloading", "Queued", "Paused") }
+            for (record in records) {
+                cancel(context, record.id)
+            }
+        }
 
         private fun sendControl(context: Context, action: String, id: String) {
             context.startService(

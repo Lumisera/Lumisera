@@ -7,3 +7,5 @@ app/src/main/jniLibs/
 /lumisera-release.jks
 /release/*
 !/release/Lumisera-Downloader-v9.9.1999.apk
+
+.kotlin/

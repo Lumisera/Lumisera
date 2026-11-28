@@ -105,5 +105,14 @@
             android:name=".UBlockFilterUpdateJobService"
             android:exported="true"
             android:permission="android.permission.BIND_JOB_SERVICE" />
+        <receiver
+            android:name=".ServiceActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.lumisera.downloader.EXIT" />
+                <action android:name="com.lumisera.downloader.START_ALL" />
+                <action android:name="com.lumisera.downloader.STOP_ALL" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

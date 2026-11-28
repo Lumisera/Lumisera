@@ -1319,8 +1319,9 @@ private fun BrowserScreen(
                 url = url,
                 userAgent = media.userAgent,
                 referer = media.referer,
-                cookie = sameOriginCookie(url, media.referer),
-                title = Uri.parse(url).lastPathSegment,
+                // Pass the browser cookie captured at sniff time (falls back to same-origin cookie).
+                cookie = media.cookie ?: sameOriginCookie(url, media.referer),
+                title = Uri.parse(url).lastPathSegment ?: GrabberSniffer.fileNameFor(url, media.mimeType),
                 dashRepresentationId = dashId,
                 requestId = System.nanoTime()
             )
@@ -1611,10 +1612,36 @@ private fun BrowserScreen(
                                     isUserGesture: Boolean,
                                     resultMsg: android.os.Message?
                                 ): Boolean {
-                                    (context as? ComponentActivity)?.runOnUiThread {
-                                        tab.blockedCount++
+                                    // Allow pop-up windows to be created, but route any download that
+                                    // starts inside them (target="_blank" file links, etc.) through
+                                    // Lumisera's download confirmation dialog instead of opening a
+                                    // blank tab or failing silently.
+                                    val popup = WebView(view?.context ?: context).apply {
+                                        settings.apply {
+                                            javaScriptEnabled = true
+                                            domStorageEnabled = true
+                                            setSupportMultipleWindows(true)
+                                            javaScriptCanOpenWindowsAutomatically = false
+                                        }
+                                        setDownloadListener(DownloadListener { target, userAgent, contentDisposition, mimeType, _ ->
+                                            val fileName = URLUtil.guessFileName(target, contentDisposition, mimeType)
+                                            onDownloadRequested(
+                                                ExternalDownloadRequest(
+                                                    url = target,
+                                                    userAgent = userAgent,
+                                                    referer = view?.url,
+                                                    cookie = CookieManager.getInstance()
+                                                        .getCookie(target)
+                                                        .takeIf(String::isNotBlank),
+                                                    title = fileName,
+                                                    requestId = System.nanoTime()
+                                                )
+                                            )
+                                        })
                                     }
-                                    return false
+                                    (resultMsg?.obj as? WebView.WebViewTransport)?.let { it.webView = popup }
+                                    resultMsg?.sendToTarget()
+                                    return true
                                 }
                             }
                             webViewClient = object : WebViewClient() {
@@ -1636,13 +1663,51 @@ private fun BrowserScreen(
                                             ByteArrayInputStream(ByteArray(0))
                                         )
                                     }
-                                    if (MediaSniffer.isMedia(target, null)) {
-                                        (context as? ComponentActivity)?.runOnUiThread {
-                                            tab.addMedia(
-                                                target,
-                                                request.requestHeaders["User-Agent"] ?: tab.defaultUserAgent,
-                                                request.requestHeaders["Referer"] ?: tab.url
-                                            )
+                                    val userAgent = request.requestHeaders["User-Agent"] ?: tab.defaultUserAgent
+                                    val referer = request.requestHeaders["Referer"] ?: tab.url
+                                    val cookie = CookieManager.getInstance()
+                                        .getCookie(target)
+                                        .takeIf(String::isNotBlank)
+                                    val mimeType = mimeTypeFor(target)
+                                    if (GrabberSniffer.isDownloadable(target, mimeType)) {
+                                        val kind = GrabberSniffer.kindFor(target, mimeType)
+                                        runCatching {
+                                            (context as? ComponentActivity)?.runOnUiThread {
+                                                tab.addMedia(
+                                                    target,
+                                                    userAgent,
+                                                    referer,
+                                                    mimeType,
+                                                    cookie = cookie,
+                                                    kind = kind
+                                                )
+                                            }
+                                        }
+                                        // Probe Content-Length / HEAD so the grabber sheet can show file size.
+                                        scope.launch {
+                                            val sizeBytes = withContext(Dispatchers.IO) {
+                                                runCatching {
+                                                    probeDownloadMetadata(
+                                                        target,
+                                                        userAgent,
+                                                        referer,
+                                                        cookie
+                                                    )
+                                                }.getOrNull()?.sizeBytes
+                                            }
+                                            runCatching {
+                                                (context as? ComponentActivity)?.runOnUiThread {
+                                                    tab.addMedia(
+                                                        target,
+                                                        userAgent,
+                                                        referer,
+                                                        mimeType,
+                                                        sizeBytes = sizeBytes,
+                                                        cookie = cookie,
+                                                        kind = kind
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                     return super.shouldInterceptRequest(view, request)
@@ -1965,6 +2030,27 @@ private fun BrowserScreen(
                                         )
                                     }
                                 }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    media.kind?.let { kind ->
+                                        val icon = when (kind) {
+                                            GrabbedKind.VIDEO -> Icons.Rounded.Movie
+                                            GrabbedKind.AUDIO -> Icons.Rounded.MusicNote
+                                            GrabbedKind.STREAM -> Icons.Rounded.Refresh
+                                            GrabbedKind.DOCUMENT -> Icons.Rounded.Description
+                                            GrabbedKind.ARCHIVE -> Icons.Rounded.Archive
+                                            GrabbedKind.PACKAGE -> Icons.Rounded.Apps
+                                            GrabbedKind.BINARY -> Icons.Rounded.Brightness4
+                                            else -> Icons.Rounded.Folder
+                                        }
+                                        Icon(imageVector = icon, contentDescription = null,
+                                            modifier = Modifier.size(16.dp), tint = Accent)
+                                        Text(
+                                            kind.label + (media.sizeBytes?.let { " · ${formatExactBytes(it)}" }.orEmpty()),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = InkSecondary
+                                        )
+                                    }
+                                }
                                 Text(media.url, maxLines = 2, color = InkSecondary)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     GlassButton("Copy URL") {
@@ -2248,12 +2334,26 @@ private class BrowserTab(val id: Long, homepage: String) {
     var loadError by mutableStateOf<String?>(null)
     val detectedMedia = mutableStateListOf<DetectedMedia>()
 
-    fun addMedia(url: String, userAgent: String?, referer: String?, mimeType: String? = null) {
+    fun addMedia(
+        url: String,
+        userAgent: String?,
+        referer: String?,
+        mimeType: String? = null,
+        sizeBytes: Long? = null,
+        cookie: String? = null,
+        kind: GrabbedKind? = null
+    ) {
         val existingIndex = detectedMedia.indexOfFirst { it.url == url }
         if (existingIndex < 0) {
-            detectedMedia.add(DetectedMedia(url, userAgent, referer, mimeType))
-        } else if (detectedMedia[existingIndex].mimeType == null && mimeType != null) {
-            detectedMedia[existingIndex] = detectedMedia[existingIndex].copy(mimeType = mimeType)
+            detectedMedia.add(DetectedMedia(url, userAgent, referer, mimeType, sizeBytes, cookie, kind))
+        } else {
+            val existing = detectedMedia[existingIndex]
+            detectedMedia[existingIndex] = existing.copy(
+                mimeType = mimeType ?: existing.mimeType,
+                sizeBytes = sizeBytes ?: existing.sizeBytes,
+                cookie = cookie ?: existing.cookie,
+                kind = kind ?: existing.kind
+            )
         }
     }
 }
@@ -2262,7 +2362,10 @@ private data class DetectedMedia(
     val url: String,
     val userAgent: String?,
     val referer: String?,
-    val mimeType: String? = null
+    val mimeType: String? = null,
+    val sizeBytes: Long? = null,
+    val cookie: String? = null,
+    val kind: GrabbedKind? = null
 )
 private data class DownloadQuality(
     val label: String,
@@ -2270,6 +2373,83 @@ private data class DownloadQuality(
     val dashRepresentationId: String?
 )
 private data class Bookmark(val title: String, val url: String)
+
+private fun mimeTypeFor(url: String): String? {
+    val ext = try {
+        java.net.URI(url).rawPath.orEmpty()
+            .substringAfterLast('.')
+            .lowercase()
+    } catch (_: Exception) {
+        return null
+    }
+    return when (ext) {
+        "mp4" -> "video/mp4"
+        "mkv" -> "video/x-matroska"
+        "webm" -> "video/webm"
+        "mov" -> "video/quicktime"
+        "m3u8" -> "application/vnd.apple.mpegurl"
+        "mpd" -> "application/dash+xml"
+        "mp3" -> "audio/mpeg"
+        "m4a" -> "audio/mp4"
+        "aac" -> "audio/aac"
+        "flac" -> "audio/flac"
+        "ogg" -> "audio/ogg"
+        "wav" -> "audio/wav"
+        "opus" -> "audio/opus"
+        "pdf" -> "application/pdf"
+        "zip" -> "application/zip"
+        "rar" -> "application/x-rar-compressed"
+        "7z" -> "application/x-7z-compressed"
+        "apk" -> "application/vnd.android.package-archive"
+        "apks" -> "application/vnd.android.package-archive"
+        "xapk" -> "application/vnd.android.package-archive"
+        "tar" -> "application/x-tar"
+        "gz" -> "application/gzip"
+        "exe" -> "application/octet-stream"
+        "msi" -> "application/x-msi"
+        "dmg" -> "application/x-apple-diskimage"
+        "pkg" -> "application/octet-stream"
+        "deb" -> "application/vnd.debian.binary-package"
+        "rpm" -> "application/x-rpm"
+        "iso" -> "application/x-iso9660-image"
+        "img" -> "application/octet-stream"
+        "bin" -> "application/octet-stream"
+        "torrent" -> "application/x-bittorrent"
+        "dat" -> "application/octet-stream"
+        "so" -> "application/octet-stream"
+        "jar" -> "application/java-archive"
+        "doc" -> "application/msword"
+        "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        "ppt" -> "application/vnd.ms-powerpoint"
+        "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        "xls" -> "application/vnd.ms-excel"
+        "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        "epub" -> "application/epub+zip"
+        "mobi" -> "application/x-mobipocket-ebook"
+        "txt" -> "text/plain"
+        "csv" -> "text/csv"
+        "json" -> "application/json"
+        "vtt" -> "text/vtt"
+        "srt" -> "application/x-subrip"
+        "md" -> "text/markdown"
+        "html", "htm" -> "text/html"
+        "apng" -> "image/apng"
+        "avif" -> "image/avif"
+        "bmp" -> "image/bmp"
+        "gif" -> "image/gif"
+        "ico" -> "image/x-icon"
+        "jpeg", "jpg" -> "image/jpeg"
+        "png" -> "image/png"
+        "svg" -> "image/svg+xml"
+        "webp" -> "image/webp"
+        "heic", "heif" -> "image/heic"
+        "tif", "tiff" -> "image/tiff"
+        "cbz" -> "application/x-cbz"
+        "cbr" -> "application/x-cbr"
+        "djvu" -> "image/vnd.djvu"
+        else -> null
+    }
+}
 
 private fun sameOriginCookie(targetUrl: String, pageUrl: String?): String? {
     if (!isSameOrigin(targetUrl, pageUrl)) return null
