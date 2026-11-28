@@ -556,10 +556,11 @@ pub fn warm_up_engine() -> Result<(), CoreError> {
     runtime().map(|_| ())
 }
 
-fn client(user_agent: Option<&str>, referer: Option<&str>) -> Result<Client, CoreError> {
+fn client(user_agent: Option<&str>, referer: Option<&str>, origin: Option<&str>) -> Result<Client, CoreError> {
     client_with_timeouts(
         user_agent,
         referer,
+        origin,
         Duration::from_secs(20),
         Duration::from_secs(120),
     )
@@ -568,6 +569,7 @@ fn client(user_agent: Option<&str>, referer: Option<&str>) -> Result<Client, Cor
 fn client_with_timeouts(
     user_agent: Option<&str>,
     referer: Option<&str>,
+    origin: Option<&str>,
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<Client, CoreError> {
@@ -584,14 +586,20 @@ fn client_with_timeouts(
             .map_err(|error| CoreError::InvalidUrl(format!("Invalid Referer header: {error}")))?;
         headers.insert(header::REFERER, value);
     }
+    if let Some(origin) = origin.filter(|value| !value.trim().is_empty()) {
+        let value = header::HeaderValue::from_str(origin)
+            .map_err(|error| CoreError::InvalidUrl(format!("Invalid Origin header: {error}")))?;
+        headers.insert(header::ORIGIN, value);
+    }
+    let default_ua = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
     let mut builder = tuned_client_builder()
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
-        .user_agent("Lumisera/1.0 (Android download manager)")
-        .default_headers(headers);
-    if let Some(user_agent) = user_agent.filter(|value| !value.trim().is_empty()) {
-        builder = builder.user_agent(user_agent);
-    }
+        .user_agent(user_agent.filter(|v| !v.trim().is_empty()).unwrap_or(default_ua))
+        .default_headers(headers)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            attempt.follow()
+        }));
     builder
         .build()
         .map_err(|error| CoreError::Download(error.to_string()))
@@ -613,6 +621,7 @@ pub fn probe_download_metadata(
     let http = client_with_timeouts(
         user_agent.as_deref(),
         referer.as_deref(),
+        None,
         Duration::from_secs(5),
         Duration::from_secs(5),
     )?;
@@ -724,15 +733,20 @@ fn disposition_filename(headers: &header::HeaderMap) -> Option<String> {
 
 fn standard_headers() -> header::HeaderMap {
     let mut headers = header::HeaderMap::new();
-    headers.insert(header::ACCEPT, header::HeaderValue::from_static("*/*"));
+    headers.insert(header::ACCEPT, header::HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     headers.insert(
         header::ACCEPT_ENCODING,
-        header::HeaderValue::from_static("gzip, deflate, br"),
+        header::HeaderValue::from_static("gzip, deflate, br, zstd"),
     );
     headers.insert(
         header::ACCEPT_LANGUAGE,
         header::HeaderValue::from_static("en-US,en;q=0.9"),
     );
+    headers.insert(header::HeaderName::from_static("sec-fetch-dest"), header::HeaderValue::from_static("document"));
+    headers.insert(header::HeaderName::from_static("sec-fetch-mode"), header::HeaderValue::from_static("navigate"));
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), header::HeaderValue::from_static("none"));
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), header::HeaderValue::from_static("?1"));
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, header::HeaderValue::from_static("1"));
     headers
 }
 
@@ -830,7 +844,7 @@ fn google_drive_file_id(url: &Url) -> Option<String> {
 }
 
 async fn resolve_mediafire_url(url: Url) -> Result<String, CoreError> {
-    let http = client(None, None)?;
+    let http = client(None, None, None)?;
     let response = http
         .get(url)
         .send()
@@ -889,7 +903,7 @@ async fn resolve_mediafire_url(url: Url) -> Result<String, CoreError> {
 }
 
 async fn resolve_google_drive_url(file_id: String) -> Result<String, CoreError> {
-    let http = client(None, None)?;
+    let http = client(None, None, None)?;
     let mut request_url = Url::parse("https://drive.google.com/uc")
         .map_err(|error| CoreError::InvalidUrl(error.to_string()))?;
     request_url
@@ -1336,7 +1350,8 @@ async fn download(
             .await
             .map_err(|error| CoreError::File(error.to_string()))?;
     }
-    let client = client(options.user_agent.as_deref(), options.referer.as_deref())?;
+    let origin = options.referer.as_deref().and_then(|r| Url::parse(r).ok()).map(|u| u.origin().ascii_serialization());
+    let client = client(options.user_agent.as_deref(), options.referer.as_deref(), origin.as_deref())?;
     let cookie = cookie_header(options.cookie.as_deref())?;
     let speed_limiter = SpeedLimiter::new(options.speed_limit_kbps);
     if options.threads > 1 {
@@ -2073,7 +2088,8 @@ pub fn list_hls_variants(
                 "Only HTTP and HTTPS playlists are supported".into(),
             ));
         }
-        let http = client(user_agent.as_deref(), referer.as_deref())?;
+        let origin = referer.as_deref().and_then(|r| Url::parse(r).ok()).map(|u| u.origin().ascii_serialization());
+        let http = client(user_agent.as_deref(), referer.as_deref(), origin.as_deref())?;
         let cookie = cookie_header(cookie.as_deref())?;
         let response = attach_same_origin_cookie(
             http.get(playlist.clone()),
@@ -2409,7 +2425,8 @@ async fn download_playlist(
             "Only HTTP and HTTPS playlists are supported".into(),
         ));
     }
-    let http = client(user_agent.as_deref(), referer.as_deref())?;
+    let origin = referer.as_deref().and_then(|r| Url::parse(r).ok()).map(|u| u.origin().ascii_serialization());
+    let http = client(user_agent.as_deref(), referer.as_deref(), origin.as_deref())?;
     let cookie = cookie_header(cookie.as_deref())?;
     task.wait_until_running().await?;
     let response = tokio::select! {
@@ -2650,7 +2667,8 @@ async fn fetch_dash_manifest(
             "Only HTTP and HTTPS DASH manifests are supported".into(),
         ));
     }
-    let http = client(user_agent, referer)?;
+    let origin = referer.as_deref().and_then(|r| Url::parse(r).ok()).map(|u| u.origin().ascii_serialization());
+    let http = client(user_agent, referer, origin.as_deref())?;
     let cookie = cookie_header(cookie)?;
     let response = attach_same_origin_cookie(http.get(url.clone()), &url, &url, cookie.as_ref())
         .send()
@@ -2696,7 +2714,7 @@ async fn download_dash_inner(
     }
     .ok_or_else(|| CoreError::Download("Requested DASH quality was not found".into()))?;
     let selected = variants.swap_remove(selected_index);
-    let http = client(options.user_agent.as_deref(), options.referer.as_deref())?;
+    let http = client(options.user_agent.as_deref(), options.referer.as_deref(), None)?;
     let cookie = cookie_header(options.cookie.as_deref())?;
     let target = PathBuf::from(destination);
     if let Some(parent) = target.parent() {
@@ -3706,7 +3724,7 @@ mod tests {
 
     #[test]
     fn cookies_are_attached_only_to_the_source_origin() {
-        let http = client(None, None).unwrap();
+        let http = client(None, None, None).unwrap();
         let source = Url::parse("https://media.example/video.m3u8").unwrap();
         let same_origin = Url::parse("https://media.example/segment.ts").unwrap();
         let cross_origin = Url::parse("https://cdn.example/segment.ts").unwrap();
@@ -3767,7 +3785,7 @@ mod tests {
         runtime()
             .unwrap()
             .block_on(async {
-                client(Some("Lumisera test agent"), None)?
+                client(Some("Lumisera test agent"), None, None)?
                     .get(format!("http://{address}/"))
                     .send()
                     .await
@@ -3777,8 +3795,8 @@ mod tests {
             .error_for_status()
             .unwrap();
         let request = server.join().unwrap().to_ascii_lowercase();
-        assert!(request.contains("accept: */*"));
-        assert!(request.contains("accept-encoding: gzip, deflate, br"));
+        assert!(request.contains("accept: text/html"));
+        assert!(request.contains("accept-encoding: gzip, deflate, br, zstd"));
         assert!(request.contains("accept-language: en-us,en;q=0.9"));
         assert!(request.contains("user-agent: lumisera test agent"));
     }
