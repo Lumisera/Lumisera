@@ -3,8 +3,10 @@ package dev.jason.gboardpatches.extension.frostedglass;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.SweepGradient;
@@ -32,6 +34,8 @@ import java.util.WeakHashMap;
 public final class GboardLiquidVisualRuntime {
     private static final String ROOT = ".keyboard-base-area.keyboard-outline";
     private static final String FLOATING_ROOT = ".keyboard-base-area";
+    private static final String KEYBOARD_HOLDER_CLASS =
+            "com.google.android.libraries.inputmethod.widgets.KeyboardHolder";
     private static final String WALLPAPER_FILE = "gboard-patches-keyboard-wallpaper";
     private static final Map<View, WeakReference<Session>> SESSIONS = new WeakHashMap<>();
 
@@ -103,13 +107,34 @@ public final class GboardLiquidVisualRuntime {
         return null;
     }
 
+    /** Prefer Gboard's measured panel over its potentially full-window semantic root. */
+    private static View findKeyboardPanel(View root) {
+        View holder = findKeyboardHolder(root);
+        return holder != null ? holder : root;
+    }
+
+    private static View findKeyboardHolder(View view) {
+        if (view == null || view.getVisibility() != View.VISIBLE) return null;
+        if (KEYBOARD_HOLDER_CLASS.equals(view.getClass().getName()) && view.isShown()
+                && view.getWidth() > 0 && view.getHeight() > 0) return view;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int index = 0; index < group.getChildCount(); index++) {
+                View holder = findKeyboardHolder(group.getChildAt(index));
+                if (holder != null) return holder;
+            }
+        }
+        return null;
+    }
+
     private static final class Session implements View.OnAttachStateChangeListener,
             View.OnLayoutChangeListener, ViewTreeObserver.OnPreDrawListener,
             ViewTreeObserver.OnWindowFocusChangeListener {
         private final WeakReference<View> rootRef;
         private ViewGroup host;
+        private ViewGroup rootHost;
         private WallpaperView wallpaper;
-        private RgbBorderOverlayView border;
+        private RgbBorderDrawable border;
         private GlassHighlightView highlights;
         private boolean attached;
         private boolean visible;
@@ -122,10 +147,19 @@ public final class GboardLiquidVisualRuntime {
         void configure(Context context) {
             View root = rootRef.get();
             if (!(root instanceof ViewGroup)) return;
-            ViewGroup group = (ViewGroup) root;
+            ViewGroup keyboardRoot = (ViewGroup) root;
+            View panel = findKeyboardPanel(root);
+            ViewGroup group = panel instanceof ViewGroup ? (ViewGroup) panel : keyboardRoot;
             if (host != group) {
                 removeLayers();
                 host = group;
+                if (host != keyboardRoot) host.addOnLayoutChangeListener(this);
+            }
+            if (rootHost != keyboardRoot) {
+                if (highlights != null && rootHost != null)
+                    rootHost.getOverlay().remove(highlights);
+                highlights = null;
+                rootHost = keyboardRoot;
             }
             File file = new File(context.getFilesDir(), WALLPAPER_FILE);
             if (!file.isFile() || file.length() <= 0) removeWallpaper();
@@ -141,8 +175,8 @@ public final class GboardLiquidVisualRuntime {
                         drawable = android.graphics.ImageDecoder.decodeDrawable(
                                 android.graphics.ImageDecoder.createSource(file),
                                 (decoder, info, source) -> decoder.setTargetSize(
-                                        Math.max(1, Math.min(2048, root.getWidth())),
-                                        Math.max(1, Math.min(2048, root.getHeight()))));
+                                        Math.max(1, Math.min(2048, panel.getWidth())),
+                                        Math.max(1, Math.min(2048, panel.getHeight()))));
                     } else {
                         drawable = Drawable.createFromPath(file.getAbsolutePath());
                     }
@@ -161,29 +195,27 @@ public final class GboardLiquidVisualRuntime {
             if (attached && wallpaper != null) wallpaper.startAnimation();
             if (GboardLiquidVisualSettings.rgbEnabled(context)) {
                 if (border == null) {
-                    border = new RgbBorderOverlayView(context, root);
-                    border.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                    group.addView(border, ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT);
+                    border = new RgbBorderDrawable(context, root, panel);
+                    group.getOverlay().add(border);
                     layoutOverlayViews();
                 }
                 border.setAnimatedRgbEnabled(attached && visible);
-                border.paint.setAlpha(Math.round(255f * GboardLiquidVisualSettings.rgbOpacity(context) / 100f));
-                border.invalidate();
+                border.setAlpha(Math.round(255f * GboardLiquidVisualSettings.rgbOpacity(context) / 100f));
                 group.invalidate();
             } else if (border != null) {
                 border.setAnimatedRgbEnabled(false);
-                group.removeView(border);
+                group.getOverlay().remove(border);
+                border.setCallback(null);
                 border = null;
             }
             boolean glassEnabled = GboardPatchesSettings.readRuntimeSetting(context,
                     GboardFrostedGlassSettings::readEnabled, false);
             if (glassEnabled && highlights == null) {
                 highlights = new GlassHighlightView(context, root);
-                group.getOverlay().add(highlights);
+                keyboardRoot.getOverlay().add(highlights);
                 layoutOverlayViews();
             } else if (!glassEnabled && highlights != null) {
-                group.getOverlay().remove(highlights);
+                keyboardRoot.getOverlay().remove(highlights);
                 highlights = null;
             }
         }
@@ -191,12 +223,14 @@ public final class GboardLiquidVisualRuntime {
         private void layoutOverlayViews() {
             View root = rootRef.get();
             if (root == null) return;
-            int width = root.getWidth();
-            int height = root.getHeight();
-            if (width <= 0 || height <= 0) return;
-            layoutOverlay(wallpaper, width, height);
-            layoutOverlay(border, width, height);
-            layoutOverlay(highlights, width, height);
+            int width = host == null ? 0 : host.getWidth();
+            int height = host == null ? 0 : host.getHeight();
+            if (width > 0 && height > 0) {
+                layoutOverlay(wallpaper, width, height);
+                if (border != null) border.setBounds(0, 0, width, height);
+            }
+            if (root.getWidth() > 0 && root.getHeight() > 0)
+                layoutOverlay(highlights, root.getWidth(), root.getHeight());
         }
 
         private static void layoutOverlay(View overlay, int width, int height) {
@@ -210,6 +244,7 @@ public final class GboardLiquidVisualRuntime {
         @Override public void onLayoutChange(View view, int left, int top, int right, int bottom,
                 int oldLeft, int oldTop, int oldRight, int oldBottom) {
             layoutOverlayViews();
+            if (host != null) host.invalidate();
         }
 
         void pause() {
@@ -236,12 +271,17 @@ public final class GboardLiquidVisualRuntime {
         }
 
         private void removeLayers() {
-            pause();
             removeWallpaper();
             if (host != null) {
-                if (border != null) host.removeView(border);
-                if (highlights != null) host.getOverlay().remove(highlights);
+                if (border != null) {
+                    border.setAnimatedRgbEnabled(false);
+                    host.getOverlay().remove(border);
+                    border.setCallback(null);
+                }
+                View root = rootRef.get();
+                if (host != root) host.removeOnLayoutChangeListener(this);
             }
+            if (highlights != null && rootHost != null) rootHost.getOverlay().remove(highlights);
             border = null;
             highlights = null;
         }
@@ -250,7 +290,10 @@ public final class GboardLiquidVisualRuntime {
             attached = true;
             visible = true;
             installWatchdogs();
-            if (border != null) border.setAnimatedRgbEnabled(true);
+            if (border != null) {
+                border.setAnimatedRgbEnabled(true);
+                if (host != null) host.invalidate();
+            }
             if (wallpaper != null) wallpaper.startAnimation();
         }
         @Override public void onViewDetachedFromWindow(View view) {
@@ -416,70 +459,86 @@ public final class GboardLiquidVisualRuntime {
         }
     }
 
-    private static final class RgbBorderOverlayView extends View {
+    private static final class RgbBorderDrawable extends Drawable {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
         private final RectF bounds = new RectF();
-        private final WeakReference<View> source;
+        private final WeakReference<View> rootRef;
+        private final WeakReference<View> panelRef;
+        private final float density;
         private boolean animatedRgbEnabled;
         private long animationStart;
         private int shaderWidth;
         private int shaderHeight;
-        private int shapeWidth;
-        private int shapeHeight;
-        private GboardFrostedGlassShape shape;
-        RgbBorderOverlayView(Context context, View root) {
-            super(context);
-            source = new WeakReference<>(root);
-            setWillNotDraw(false);
-            setClickable(false);
-            setFocusable(false);
-            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        RgbBorderDrawable(Context context, View root, View panel) {
+            rootRef = new WeakReference<>(root);
+            panelRef = new WeakReference<>(panel);
+            density = context.getResources().getDisplayMetrics().density;
             paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(3.5f * getResources().getDisplayMetrics().density);
+            paint.setStrokeWidth(3.5f * density);
         }
 
         void setAnimatedRgbEnabled(boolean enabled) {
             if (animatedRgbEnabled == enabled) return;
             animatedRgbEnabled = enabled;
             if (enabled) animationStart = SystemClock.uptimeMillis();
-            invalidate();
+            View panel = panelRef.get();
+            if (panel != null) panel.invalidate();
+            invalidateSelf();
         }
 
-        @Override protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            View root = source.get();
-            if (root == null || getWidth() <= 0 || getHeight() <= 0) return;
-            bounds.set(paint.getStrokeWidth() / 2, paint.getStrokeWidth() / 2,
-                    getWidth() - paint.getStrokeWidth() / 2,
-                    getHeight() - paint.getStrokeWidth() / 2);
-            if (shapeWidth != getWidth() || shapeHeight != getHeight() || shape == null) {
-                shape = GboardFrostedGlassShape.resolve(root, root.getBackground());
-                shapeWidth = getWidth();
-                shapeHeight = getHeight();
+        @Override protected void onBoundsChange(Rect drawableBounds) {
+            super.onBoundsChange(drawableBounds);
+            int width = drawableBounds.width();
+            int height = drawableBounds.height();
+            if (width <= 0 || height <= 0) return;
+            View root = rootRef.get();
+            View panel = panelRef.get();
+            GboardFrostedGlassShape shape = panel == null ? null
+                    : GboardFrostedGlassShape.resolve(panel, panel.getBackground());
+            if (shape != null && shape.isSquare() && root != null
+                    && panel.getWidth() == root.getWidth()) {
+                GboardFrostedGlassShape rootShape = GboardFrostedGlassShape.resolve(
+                        root, root.getBackground());
+                if (rootShape != null && !rootShape.isSquare()) shape = shape.withCorners(rootShape);
             }
             path.reset();
             if (shape != null) path.set(shape.path(0f, 0f));
-            else path.addRoundRect(bounds, 0f, 0f, Path.Direction.CW);
-            ensureShader(getWidth(), getHeight());
+            else {
+                float radius = 8f * density;
+                bounds.set(drawableBounds);
+                path.addRoundRect(bounds, radius, radius, Path.Direction.CW);
+            }
+            ensureShader(width, height);
+            invalidateSelf();
+        }
+
+        @Override public void draw(Canvas canvas) {
+            Rect drawableBounds = getBounds();
+            if (drawableBounds.isEmpty() || path.isEmpty()) return;
             canvas.save();
             canvas.clipPath(path);
             float rotation = ((SystemClock.uptimeMillis() - animationStart) % 4200L)
                     * 360f / 4200f;
-            canvas.rotate(rotation, getWidth() / 2f, getHeight() / 2f);
+            canvas.rotate(rotation, drawableBounds.exactCenterX(), drawableBounds.exactCenterY());
             canvas.drawPath(path, paint);
             canvas.restore();
-            if (animatedRgbEnabled && isShown()) postInvalidateOnAnimation();
+            View panel = panelRef.get();
+            if (animatedRgbEnabled && panel != null && panel.isShown())
+                panel.postInvalidateOnAnimation();
         }
 
-        @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
-            super.onSizeChanged(width, height, oldWidth, oldHeight);
-            shapeWidth = 0;
-            shapeHeight = 0;
-            path.reset();
-            ensureShader(width, height);
-            invalidate();
+        @Override public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+            invalidateSelf();
         }
+
+        @Override public void setColorFilter(ColorFilter colorFilter) {
+            paint.setColorFilter(colorFilter);
+            invalidateSelf();
+        }
+
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
 
         private void ensureShader(int width, int height) {
             if (width <= 0 || height <= 0 || shaderWidth == width && shaderHeight == height) return;
