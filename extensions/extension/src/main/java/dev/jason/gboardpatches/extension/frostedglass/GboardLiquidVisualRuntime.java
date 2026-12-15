@@ -15,7 +15,6 @@ import android.os.Build;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
-import android.widget.FrameLayout;
 import android.widget.ImageView;
 
 import androidx.annotation.RequiresApi;
@@ -54,6 +53,7 @@ public final class GboardLiquidVisualRuntime {
                     session = new Session(root);
                     SESSIONS.put(root, new WeakReference<>(session));
                     root.addOnAttachStateChangeListener(session);
+                    root.addOnLayoutChangeListener(session);
                 }
             }
             session.attached = root.isAttachedToWindow();
@@ -85,7 +85,8 @@ public final class GboardLiquidVisualRuntime {
         return null;
     }
 
-    private static final class Session implements View.OnAttachStateChangeListener {
+    private static final class Session implements View.OnAttachStateChangeListener,
+            View.OnLayoutChangeListener {
         private final WeakReference<View> rootRef;
         private ViewGroup host;
         private ImageView wallpaper;
@@ -106,7 +107,7 @@ public final class GboardLiquidVisualRuntime {
             }
             File file = new File(context.getFilesDir(), WALLPAPER_FILE);
             if (!file.isFile() && wallpaper != null) {
-                group.removeView(wallpaper);
+                group.getOverlay().remove(wallpaper);
                 wallpaper = null;
             }
             if (file.isFile() && file.length() > 0 && wallpaper == null) {
@@ -127,10 +128,9 @@ public final class GboardLiquidVisualRuntime {
                     if (drawable != null) {
                         image.setImageDrawable(drawable);
                         image.setAlpha(GboardLiquidVisualSettings.wallpaperOpacity(context) / 100f);
-                        group.addView(image, 0, new FrameLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT));
+                        group.getOverlay().add(image);
                         wallpaper = image;
+                        layoutOverlayViews();
                         if (attached && Build.VERSION.SDK_INT >= 28) startIfAnimated(drawable);
                     }
                 } catch (Throwable ignored) { }
@@ -138,29 +138,51 @@ public final class GboardLiquidVisualRuntime {
             if (GboardLiquidVisualSettings.rgbEnabled(context)) {
                 if (border == null) {
                     border = new BorderView(context, root);
-                    group.addView(border, new FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT));
+                    group.getOverlay().add(border);
+                    layoutOverlayViews();
                 }
                 if (attached) start();
                 border.paint.setAlpha(Math.round(255f * GboardLiquidVisualSettings.rgbOpacity(context) / 100f));
             } else if (border != null) {
                 if (animator != null) animator.cancel();
                 animator = null;
-                group.removeView(border);
+                group.getOverlay().remove(border);
                 border = null;
             }
             boolean glassEnabled = GboardPatchesSettings.readRuntimeSetting(context,
                     GboardFrostedGlassSettings::readEnabled, false);
             if (glassEnabled && highlights == null) {
                 highlights = new GlassHighlightView(context, root);
-                group.addView(highlights, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT));
+                group.getOverlay().add(highlights);
+                layoutOverlayViews();
             } else if (!glassEnabled && highlights != null) {
-                group.removeView(highlights);
+                group.getOverlay().remove(highlights);
                 highlights = null;
             }
+        }
+
+        private void layoutOverlayViews() {
+            View root = rootRef.get();
+            if (root == null) return;
+            int width = root.getWidth();
+            int height = root.getHeight();
+            if (width <= 0 || height <= 0) return;
+            layoutOverlay(wallpaper, width, height);
+            layoutOverlay(border, width, height);
+            layoutOverlay(highlights, width, height);
+        }
+
+        private static void layoutOverlay(View overlay, int width, int height) {
+            if (overlay == null) return;
+            int widthSpec = View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY);
+            int heightSpec = View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY);
+            overlay.measure(widthSpec, heightSpec);
+            overlay.layout(0, 0, width, height);
+        }
+
+        @Override public void onLayoutChange(View view, int left, int top, int right, int bottom,
+                int oldLeft, int oldTop, int oldRight, int oldBottom) {
+            layoutOverlayViews();
         }
 
         private void start() {
@@ -188,9 +210,9 @@ public final class GboardLiquidVisualRuntime {
         private void removeLayers() {
             pause();
             if (host != null) {
-                if (wallpaper != null) host.removeView(wallpaper);
-                if (border != null) host.removeView(border);
-                if (highlights != null) host.removeView(highlights);
+                if (wallpaper != null) host.getOverlay().remove(wallpaper);
+                if (border != null) host.getOverlay().remove(border);
+                if (highlights != null) host.getOverlay().remove(highlights);
             }
             wallpaper = null;
             border = null;
