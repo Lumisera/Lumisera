@@ -145,6 +145,9 @@ public final class GboardFrostedGlassSettingsFeature
             addTransparencyRows(rows, host, context, enabled, true,
                     GboardFrostedGlassSettings.readKeyTransparencyMode(preferences),
                     GboardFrostedGlassSettings.readKeyCustomOpacity(preferences));
+            java.util.List<GboardPatchesSettingsContract.Row> liquidRows =
+                    liquidVisualRows(host, context, preferences);
+            rows.addAll(liquidRows);
             rows.add(new GboardPatchesSettingsContract.ToggleRow(
                     seamlessTitle, seamlessSummary, enabled,
                     GboardFrostedGlassSettings.readSeamlessNavBarEnabled(preferences), value -> {
@@ -169,6 +172,87 @@ public final class GboardFrostedGlassSettingsFeature
             Log.w(TAG, "Failed to render frosted glass settings", throwable);
             return errorScreen();
         }
+    }
+
+    private java.util.List<GboardPatchesSettingsContract.Row> liquidVisualRows(
+            GboardPatchesSettingsContract.FeatureHost host, Context context,
+            SharedPreferences preferences) {
+        java.util.List<GboardPatchesSettingsContract.Row> rows = new java.util.ArrayList<>();
+        rows.add(new GboardPatchesSettingsContract.ToggleRow(
+                "Animated RGB border", "Draw a clipped animated border around the keyboard.",
+                true, preferences.getBoolean(GboardLiquidVisualSettings.RGB, false), value -> {
+                    preferences.edit().putBoolean(GboardLiquidVisualSettings.RGB, value).apply();
+                    GboardPatchesSettingsContract.refresh(host);
+                }));
+        rows.add(new GboardPatchesSettingsContract.SliderRow(
+                "Border opacity", "Opacity of the RGB border.", 10, 100, 5,
+                preferences.getInt(GboardLiquidVisualSettings.RGB_OPACITY, 90), true,
+                value -> value + "%", value -> preferences.edit()
+                        .putInt(GboardLiquidVisualSettings.RGB_OPACITY, value).apply()));
+        rows.add(new GboardPatchesSettingsContract.SliderRow(
+                "Wallpaper opacity", "Opacity of the animated keyboard wallpaper.",
+                5, 100, 5, preferences.getInt(GboardLiquidVisualSettings.WALLPAPER_OPACITY, 35),
+                true, value -> value + "%", value -> preferences.edit()
+                        .putInt(GboardLiquidVisualSettings.WALLPAPER_OPACITY, value).apply()));
+        rows.add(new GboardPatchesSettingsContract.ActionRow("Pick GIF or WebP wallpaper",
+                wallpaperSummary(context), true, () -> GboardPatchesSettingsContract.openBinaryDocument(
+                        host, new String[] {"image/gif", "image/webp"}, 15 * 1024 * 1024,
+                        document -> importWallpaper(host, context, document.getData()))));
+        rows.add(new GboardPatchesSettingsContract.ActionRow("Clear wallpaper",
+                "Remove the saved keyboard wallpaper.",
+                new java.io.File(context.getFilesDir(), GboardLiquidVisualSettings.WALLPAPER).exists(),
+                false, () -> {
+                    new java.io.File(context.getFilesDir(), GboardLiquidVisualSettings.WALLPAPER).delete();
+                    GboardPatchesSettingsContract.refresh(host);
+                }));
+        return rows;
+    }
+
+    private static String wallpaperSummary(Context context) {
+        java.io.File file = new java.io.File(context.getFilesDir(),
+                GboardLiquidVisualSettings.WALLPAPER);
+        return file.isFile() ? "A wallpaper is saved. Select another to replace it."
+                : "Choose a local GIF or animated WebP file.";
+    }
+
+    private static void importWallpaper(GboardPatchesSettingsContract.FeatureHost host,
+            Context context, byte[] data) {
+        if (data == null || data.length < 16 || data.length > 15 * 1024 * 1024
+                || !isGif(data) && !isWebp(data)) {
+            GboardPatchesSettingsContract.showMessage(host,
+                    "Choose a valid GIF or WebP file under 15 MB.");
+            return;
+        }
+        java.io.File destination = new java.io.File(context.getFilesDir(),
+                GboardLiquidVisualSettings.WALLPAPER);
+        java.io.File temporary = new java.io.File(context.getFilesDir(),
+                GboardLiquidVisualSettings.WALLPAPER + ".tmp");
+        try {
+            try (java.io.FileOutputStream output = new java.io.FileOutputStream(temporary)) {
+                output.write(data);
+                output.getFD().sync();
+            }
+            if (!temporary.renameTo(destination)) {
+                if (!destination.delete() || !temporary.renameTo(destination))
+                    throw new java.io.IOException("Unable to install wallpaper");
+            }
+            GboardPatchesSettingsContract.refresh(host);
+            GboardPatchesSettingsContract.showMessage(host, "Keyboard wallpaper saved.");
+        } catch (Throwable error) {
+            temporary.delete();
+            GboardPatchesSettingsContract.showMessage(host, "Could not save this wallpaper.");
+        }
+    }
+
+    private static boolean isGif(byte[] data) {
+        return data.length >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F'
+                && data[3] == '8' && (data[4] == '7' || data[4] == '9') && data[5] == 'a';
+    }
+
+    private static boolean isWebp(byte[] data) {
+        return data.length >= 12 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F'
+                && data[3] == 'F' && data[8] == 'W' && data[9] == 'E'
+                && data[10] == 'B' && data[11] == 'P';
     }
 
     /** Stays enabled while the glass is off: these answer why it has no effect. */

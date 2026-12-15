@@ -390,13 +390,13 @@
           "description": "",
           "required": true,
           "type": "kotlin.String",
-          "default": "GboardWu",
+          "default": "Lumisera",
           "values": {
             "Gboard": "Gboard",
             "Gboard Dev": "Gboard Dev",
             "Gboard Patches": "Gboard Patches",
             "Gboard Mod": "Gboard Mod",
-            "GboardWu": "GboardWu"
+            "Lumisera": "Lumisera"
           }
         },
         {

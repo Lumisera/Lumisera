@@ -18,12 +18,14 @@ public final class GboardFrostedGlassLifecycleRuntime {
         } catch (Throwable ignored) { /* Stock window configuration stays in effect. */ }
     }
     public static void onInputViewStarted(Object receiver) {
+        GboardLiquidVisualRuntime.onShown(receiver);
         if (!supported()) return;
         try {
             GboardFrostedGlassRuntime.onWindowShown(receiver);
         } catch (Throwable ignored) { /* Never affect showing the IME. */ }
     }
     public static void onInputWindowHidden(Object receiver) {
+        GboardLiquidVisualRuntime.onHidden(receiver);
         if (!supported()) return;
         try {
             GboardFrostedGlassRuntime.onWindowHidden(receiver);

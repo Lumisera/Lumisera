@@ -150,18 +150,22 @@ val customThemeBindingsAuthority = objects.fileProperty().apply {
 android {
     namespace = "dev.jason.gboardpatches.extension"
 
+    packaging {
+        resources.excludes += "META-INF/DEPENDENCIES"
+    }
+
     buildFeatures {
         buildConfig = true
     }
 
     defaultConfig {
         minSdk = 26
-        buildConfigField("String", "PATCH_AUTHOR", "\"jasonwu1994\"")
-        buildConfigField("String", "PATCH_AUTHOR_URL", "\"https://github.com/jasonwu1994\"")
+        buildConfigField("String", "PATCH_AUTHOR", "\"Lumisera\"")
+        buildConfigField("String", "PATCH_AUTHOR_URL", "\"https://github.com/Lumisera\"")
         buildConfigField(
             "String",
             "PATCH_REPOSITORY_URL",
-            "\"https://github.com/jasonwu1994/Gboard-patches\""
+            "\"https://github.com/Lumisera/Lumisera\""
         )
         buildConfigField("String", "PATCH_VERSION", "\"${project.version}\"")
     }
