@@ -12,6 +12,7 @@ import android.graphics.SweepGradient;
 import android.graphics.drawable.AnimatedImageDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
+import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
@@ -70,6 +71,20 @@ public final class GboardLiquidVisualRuntime {
         }
     }
 
+    /** Reload the file after it is replaced from the Patches settings screen. */
+    public static void reloadWallpaper(Context context) {
+        synchronized (SESSIONS) {
+            for (WeakReference<Session> reference : SESSIONS.values()) {
+                Session session = reference.get();
+                if (session == null) continue;
+                View root = session.rootRef.get();
+                if (root == null) continue;
+                if (Looper.myLooper() == Looper.getMainLooper()) session.reloadWallpaper(context);
+                else root.post(() -> session.reloadWallpaper(context));
+            }
+        }
+    }
+
     private static View findRoot(View view) {
         if (view == null) return null;
         Object tag = view.getTag();
@@ -89,11 +104,13 @@ public final class GboardLiquidVisualRuntime {
             View.OnLayoutChangeListener {
         private final WeakReference<View> rootRef;
         private ViewGroup host;
-        private ImageView wallpaper;
+        private WallpaperView wallpaper;
         private BorderView border;
         private GlassHighlightView highlights;
         private ValueAnimator animator;
         private boolean attached;
+        private long wallpaperLength = -1;
+        private long wallpaperModified = -1;
 
         Session(View root) { rootRef = new WeakReference<>(root); }
 
@@ -106,13 +123,12 @@ public final class GboardLiquidVisualRuntime {
                 host = group;
             }
             File file = new File(context.getFilesDir(), WALLPAPER_FILE);
-            if (!file.isFile() && wallpaper != null) {
-                group.getOverlay().remove(wallpaper);
-                wallpaper = null;
-            }
+            if (!file.isFile() || file.length() <= 0) removeWallpaper();
+            else if (wallpaper != null && (wallpaperLength != file.length()
+                    || wallpaperModified != file.lastModified())) removeWallpaper();
             if (file.isFile() && file.length() > 0 && wallpaper == null) {
                 try {
-                    ImageView image = new ImageView(context);
+                    WallpaperView image = new WallpaperView(context);
                     image.setScaleType(ImageView.ScaleType.CENTER_CROP);
                     image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
                     Drawable drawable;
@@ -130,11 +146,14 @@ public final class GboardLiquidVisualRuntime {
                         image.setAlpha(GboardLiquidVisualSettings.wallpaperOpacity(context) / 100f);
                         group.getOverlay().add(image);
                         wallpaper = image;
+                        wallpaperLength = file.length();
+                        wallpaperModified = file.lastModified();
                         layoutOverlayViews();
-                        if (attached && Build.VERSION.SDK_INT >= 28) startIfAnimated(drawable);
+                        if (attached) image.startAnimation();
                     }
                 } catch (Throwable ignored) { }
             }
+            if (attached && wallpaper != null) wallpaper.startAnimation();
             if (GboardLiquidVisualSettings.rgbEnabled(context)) {
                 if (border == null) {
                     border = new BorderView(context, root);
@@ -143,6 +162,8 @@ public final class GboardLiquidVisualRuntime {
                 }
                 if (attached) start();
                 border.paint.setAlpha(Math.round(255f * GboardLiquidVisualSettings.rgbOpacity(context) / 100f));
+                border.invalidate();
+                group.invalidate();
             } else if (border != null) {
                 if (animator != null) animator.cancel();
                 animator = null;
@@ -194,6 +215,8 @@ public final class GboardLiquidVisualRuntime {
                 if (border != null) {
                     border.rotation = (Float) value.getAnimatedValue();
                     border.invalidate();
+                    View root = rootRef.get();
+                    if (root != null) root.invalidate();
                 }
             });
             animator.start();
@@ -203,26 +226,38 @@ public final class GboardLiquidVisualRuntime {
             attached = false;
             if (animator != null) animator.cancel();
             animator = null;
-            if (wallpaper != null && Build.VERSION.SDK_INT >= 28)
-                stopIfAnimated(wallpaper.getDrawable());
+            if (wallpaper != null) wallpaper.stopAnimation();
+        }
+
+        void reloadWallpaper(Context context) {
+            removeWallpaper();
+            configure(context);
+        }
+
+        private void removeWallpaper() {
+            if (wallpaper == null) return;
+            wallpaper.stopAnimation();
+            wallpaper.setImageDrawable(null);
+            if (host != null) host.getOverlay().remove(wallpaper);
+            wallpaper = null;
+            wallpaperLength = -1;
+            wallpaperModified = -1;
         }
 
         private void removeLayers() {
             pause();
+            removeWallpaper();
             if (host != null) {
-                if (wallpaper != null) host.getOverlay().remove(wallpaper);
                 if (border != null) host.getOverlay().remove(border);
                 if (highlights != null) host.getOverlay().remove(highlights);
             }
-            wallpaper = null;
             border = null;
             highlights = null;
         }
 
         @Override public void onViewAttachedToWindow(View view) {
             attached = true;
-            if (wallpaper != null && Build.VERSION.SDK_INT >= 28)
-                startIfAnimated(wallpaper.getDrawable());
+            if (wallpaper != null) wallpaper.startAnimation();
             start();
         }
         @Override public void onViewDetachedFromWindow(View view) { pause(); }
@@ -236,6 +271,42 @@ public final class GboardLiquidVisualRuntime {
     @RequiresApi(28)
     private static void stopIfAnimated(Drawable drawable) {
         if (drawable instanceof AnimatedImageDrawable) ((AnimatedImageDrawable) drawable).stop();
+    }
+
+    /** ImageView supplies the Drawable.Callback needed for AnimatedImageDrawable frame scheduling. */
+    private static final class WallpaperView extends ImageView {
+        WallpaperView(Context context) { super(context); }
+
+        void startAnimation() {
+            if (!isAttachedToWindow() || getWindowVisibility() != VISIBLE) return;
+            if (Build.VERSION.SDK_INT >= 28) startIfAnimated(getDrawable());
+        }
+
+        void stopAnimation() {
+            if (Build.VERSION.SDK_INT >= 28) stopIfAnimated(getDrawable());
+        }
+
+        @Override protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            startAnimation();
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            stopAnimation();
+            super.onDetachedFromWindow();
+        }
+
+        @Override protected void onWindowVisibilityChanged(int visibility) {
+            super.onWindowVisibilityChanged(visibility);
+            if (visibility == VISIBLE) startAnimation();
+            else stopAnimation();
+        }
+
+        @Override public void onVisibilityAggregated(boolean isVisible) {
+            super.onVisibilityAggregated(isVisible);
+            if (isVisible) startAnimation();
+            else stopAnimation();
+        }
     }
 
     /** Static one-dp specular edges for the keyboard surface and Gboard SoftKeyView keycaps. */
@@ -340,19 +411,30 @@ public final class GboardLiquidVisualRuntime {
             path.reset();
             if (shape != null) path.set(shape.path(0f, 0f));
             else path.addRoundRect(bounds, 0f, 0f, Path.Direction.CW);
-            if (shaderWidth != getWidth() || shaderHeight != getHeight()) {
-                int[] colors = {Color.RED, Color.YELLOW, Color.GREEN, Color.CYAN,
-                        Color.BLUE, Color.MAGENTA, Color.RED};
-                paint.setShader(new SweepGradient(getWidth() / 2f, getHeight() / 2f,
-                        colors, null));
-                shaderWidth = getWidth();
-                shaderHeight = getHeight();
-            }
+            ensureShader(getWidth(), getHeight());
             canvas.save();
             canvas.clipPath(path);
             canvas.rotate(rotation, getWidth() / 2f, getHeight() / 2f);
             canvas.drawPath(path, paint);
             canvas.restore();
+        }
+
+        @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+            super.onSizeChanged(width, height, oldWidth, oldHeight);
+            shapeWidth = 0;
+            shapeHeight = 0;
+            path.reset();
+            ensureShader(width, height);
+            invalidate();
+        }
+
+        private void ensureShader(int width, int height) {
+            if (width <= 0 || height <= 0 || shaderWidth == width && shaderHeight == height) return;
+            int[] colors = {Color.RED, Color.YELLOW, Color.GREEN, Color.CYAN,
+                    Color.BLUE, Color.MAGENTA, Color.RED};
+            paint.setShader(new SweepGradient(width / 2f, height / 2f, colors, null));
+            shaderWidth = width;
+            shaderHeight = height;
         }
     }
 }

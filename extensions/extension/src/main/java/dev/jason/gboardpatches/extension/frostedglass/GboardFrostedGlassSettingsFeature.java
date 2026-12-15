@@ -203,6 +203,7 @@ public final class GboardFrostedGlassSettingsFeature
                 new java.io.File(context.getFilesDir(), GboardLiquidVisualSettings.WALLPAPER).exists(),
                 false, () -> {
                     new java.io.File(context.getFilesDir(), GboardLiquidVisualSettings.WALLPAPER).delete();
+                    GboardLiquidVisualRuntime.reloadWallpaper(context);
                     GboardPatchesSettingsContract.refresh(host);
                 }));
         return rows;
@@ -236,6 +237,7 @@ public final class GboardFrostedGlassSettingsFeature
                 if (!destination.delete() || !temporary.renameTo(destination))
                     throw new java.io.IOException("Unable to install wallpaper");
             }
+            GboardLiquidVisualRuntime.reloadWallpaper(context);
             GboardPatchesSettingsContract.refresh(host);
             GboardPatchesSettingsContract.showMessage(host, "Keyboard wallpaper saved.");
         } catch (Throwable error) {
