@@ -1,6 +1,5 @@
 package dev.jason.gboardpatches.extension.frostedglass;
 
-import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -13,8 +12,10 @@ import android.graphics.drawable.AnimatedImageDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.ViewOutlineProvider;
 import android.widget.ImageView;
 
@@ -58,6 +59,8 @@ public final class GboardLiquidVisualRuntime {
                 }
             }
             session.attached = root.isAttachedToWindow();
+            session.visible = true;
+            session.installWatchdogs();
             session.configure(context);
         } catch (Throwable ignored) { }
     }
@@ -101,14 +104,16 @@ public final class GboardLiquidVisualRuntime {
     }
 
     private static final class Session implements View.OnAttachStateChangeListener,
-            View.OnLayoutChangeListener {
+            View.OnLayoutChangeListener, ViewTreeObserver.OnPreDrawListener,
+            ViewTreeObserver.OnWindowFocusChangeListener {
         private final WeakReference<View> rootRef;
         private ViewGroup host;
         private WallpaperView wallpaper;
-        private BorderView border;
+        private RgbBorderOverlayView border;
         private GlassHighlightView highlights;
-        private ValueAnimator animator;
         private boolean attached;
+        private boolean visible;
+        private ViewTreeObserver watchedObserver;
         private long wallpaperLength = -1;
         private long wallpaperModified = -1;
 
@@ -156,18 +161,19 @@ public final class GboardLiquidVisualRuntime {
             if (attached && wallpaper != null) wallpaper.startAnimation();
             if (GboardLiquidVisualSettings.rgbEnabled(context)) {
                 if (border == null) {
-                    border = new BorderView(context, root);
-                    group.getOverlay().add(border);
+                    border = new RgbBorderOverlayView(context, root);
+                    border.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                    group.addView(border, ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT);
                     layoutOverlayViews();
                 }
-                if (attached) start();
+                border.setAnimatedRgbEnabled(attached && visible);
                 border.paint.setAlpha(Math.round(255f * GboardLiquidVisualSettings.rgbOpacity(context) / 100f));
                 border.invalidate();
                 group.invalidate();
             } else if (border != null) {
-                if (animator != null) animator.cancel();
-                animator = null;
-                group.getOverlay().remove(border);
+                border.setAnimatedRgbEnabled(false);
+                group.removeView(border);
                 border = null;
             }
             boolean glassEnabled = GboardPatchesSettings.readRuntimeSetting(context,
@@ -206,26 +212,11 @@ public final class GboardLiquidVisualRuntime {
             layoutOverlayViews();
         }
 
-        private void start() {
-            if (!attached || border == null || animator != null) return;
-            animator = ValueAnimator.ofFloat(0f, 360f);
-            animator.setDuration(4200L);
-            animator.setRepeatCount(ValueAnimator.INFINITE);
-            animator.addUpdateListener(value -> {
-                if (border != null) {
-                    border.rotation = (Float) value.getAnimatedValue();
-                    border.invalidate();
-                    View root = rootRef.get();
-                    if (root != null) root.invalidate();
-                }
-            });
-            animator.start();
-        }
-
         void pause() {
+            visible = false;
             attached = false;
-            if (animator != null) animator.cancel();
-            animator = null;
+            removeWatchdogs();
+            if (border != null) border.setAnimatedRgbEnabled(false);
             if (wallpaper != null) wallpaper.stopAnimation();
         }
 
@@ -248,7 +239,7 @@ public final class GboardLiquidVisualRuntime {
             pause();
             removeWallpaper();
             if (host != null) {
-                if (border != null) host.getOverlay().remove(border);
+                if (border != null) host.removeView(border);
                 if (highlights != null) host.getOverlay().remove(highlights);
             }
             border = null;
@@ -257,10 +248,61 @@ public final class GboardLiquidVisualRuntime {
 
         @Override public void onViewAttachedToWindow(View view) {
             attached = true;
+            visible = true;
+            installWatchdogs();
+            if (border != null) border.setAnimatedRgbEnabled(true);
             if (wallpaper != null) wallpaper.startAnimation();
-            start();
         }
-        @Override public void onViewDetachedFromWindow(View view) { pause(); }
+        @Override public void onViewDetachedFromWindow(View view) {
+            removeWatchdogs();
+            pause();
+        }
+
+        private void installWatchdogs() {
+            View root = rootRef.get();
+            if (root == null || !root.isAttachedToWindow()) return;
+            ViewTreeObserver observer = root.getViewTreeObserver();
+            if (!observer.isAlive() || watchedObserver == observer) return;
+            removeWatchdogs();
+            observer.addOnPreDrawListener(this);
+            observer.addOnWindowFocusChangeListener(this);
+            watchedObserver = observer;
+        }
+
+        private void removeWatchdogs() {
+            ViewTreeObserver observer = watchedObserver;
+            watchedObserver = null;
+            if (observer == null || !observer.isAlive()) return;
+            observer.removeOnPreDrawListener(this);
+            observer.removeOnWindowFocusChangeListener(this);
+        }
+
+        private boolean keyboardVisible() {
+            View root = rootRef.get();
+            return attached && visible && root != null && root.isShown()
+                    && root.getWindowVisibility() == View.VISIBLE;
+        }
+
+        private void restartWallpaperIfNeeded() {
+            if (!keyboardVisible() || wallpaper == null || Build.VERSION.SDK_INT < 28) return;
+            Drawable drawable = wallpaper.getDrawable();
+            if (drawable instanceof AnimatedImageDrawable) {
+                AnimatedImageDrawable animated = (AnimatedImageDrawable) drawable;
+                if (!animated.isRunning()) {
+                    animated.start();
+                    wallpaper.invalidate();
+                }
+            }
+        }
+
+        @Override public boolean onPreDraw() {
+            restartWallpaperIfNeeded();
+            return true;
+        }
+
+        @Override public void onWindowFocusChanged(boolean hasWindowFocus) {
+            if (hasWindowFocus) restartWallpaperIfNeeded();
+        }
     }
 
     @RequiresApi(28)
@@ -300,6 +342,17 @@ public final class GboardLiquidVisualRuntime {
             super.onWindowVisibilityChanged(visibility);
             if (visibility == VISIBLE) startAnimation();
             else stopAnimation();
+        }
+
+        @Override protected void onVisibilityChanged(View changedView, int visibility) {
+            super.onVisibilityChanged(changedView, visibility);
+            if (visibility == VISIBLE) startAnimation();
+            else stopAnimation();
+        }
+
+        @Override public void onWindowFocusChanged(boolean hasWindowFocus) {
+            super.onWindowFocusChanged(hasWindowFocus);
+            if (hasWindowFocus) startAnimation();
         }
 
         @Override public void onVisibilityAggregated(boolean isVisible) {
@@ -363,39 +416,36 @@ public final class GboardLiquidVisualRuntime {
         }
     }
 
-    private static final class BorderView extends View {
+    private static final class RgbBorderOverlayView extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
         private final RectF bounds = new RectF();
         private final WeakReference<View> source;
-        float rotation;
+        private boolean animatedRgbEnabled;
+        private long animationStart;
         private int shaderWidth;
         private int shaderHeight;
         private int shapeWidth;
         private int shapeHeight;
         private GboardFrostedGlassShape shape;
-        BorderView(Context context, View root) {
+        RgbBorderOverlayView(Context context, View root) {
             super(context);
             source = new WeakReference<>(root);
             setWillNotDraw(false);
             setClickable(false);
             setFocusable(false);
-            if (Build.VERSION.SDK_INT >= 21) {
-                setOutlineProvider(new ViewOutlineProvider() {
-                    @Override public void getOutline(View view, android.graphics.Outline outline) {
-                        View source = BorderView.this.source.get();
-                        if (source != null && source.getOutlineProvider() != null) {
-                            source.getOutlineProvider().getOutline(source, outline);
-                        } else {
-                            outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), 0f);
-                        }
-                    }
-                });
-                setClipToOutline(true);
-            }
+            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(2f * getResources().getDisplayMetrics().density);
+            paint.setStrokeWidth(3.5f * getResources().getDisplayMetrics().density);
         }
+
+        void setAnimatedRgbEnabled(boolean enabled) {
+            if (animatedRgbEnabled == enabled) return;
+            animatedRgbEnabled = enabled;
+            if (enabled) animationStart = SystemClock.uptimeMillis();
+            invalidate();
+        }
+
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             View root = source.get();
@@ -414,9 +464,12 @@ public final class GboardLiquidVisualRuntime {
             ensureShader(getWidth(), getHeight());
             canvas.save();
             canvas.clipPath(path);
+            float rotation = ((SystemClock.uptimeMillis() - animationStart) % 4200L)
+                    * 360f / 4200f;
             canvas.rotate(rotation, getWidth() / 2f, getHeight() / 2f);
             canvas.drawPath(path, paint);
             canvas.restore();
+            if (animatedRgbEnabled && isShown()) postInvalidateOnAnimation();
         }
 
         @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
